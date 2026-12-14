@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "網頁背景一鍵替換工具",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "拖入圖片即可一鍵替換任意網站的 Web 桌面版或手機版背景圖，支援智慧偵測、點選區塊、即時對齊微調與依網域重整自動套用。",
   "permissions": [
     "sidePanel",

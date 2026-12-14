@@ -23,10 +23,13 @@ const applyBtn = document.getElementById('apply-btn');
 const restoreBtn = document.getElementById('restore-btn');
 const statusBar = document.getElementById('status-bar');
 const statusText = document.getElementById('status-text');
+const cycleLayerBtn = document.getElementById('cycle-layer-btn');
 
 let activeImageDataUrl = '';
 let activeTabHostname = '';
 let isAppliedOnCurrentTab = false;
+let currentCandidateIndex = 0;
+let totalDetectedCandidates = 0;
 
 function formatBytes(bytes) {
   if (!bytes || bytes < 1024) return `${bytes || 0} B`;
@@ -44,11 +47,18 @@ function setRadioValue(name, value) {
   if (target) target.checked = true;
 }
 
-function showStatus(message, isError = false) {
+function showStatus(message, isError = false, layerSwitchInfo = null) {
   statusText.textContent = message;
   statusBar.classList.toggle('is-error', isError);
   statusBar.classList.toggle('is-success', !isError);
   statusBar.hidden = false;
+
+  if (layerSwitchInfo && layerSwitchInfo.total > 1 && !isError) {
+    cycleLayerBtn.textContent = `換下一層 (${layerSwitchInfo.index + 1}/${layerSwitchInfo.total})`;
+    cycleLayerBtn.hidden = false;
+  } else {
+    cycleLayerBtn.hidden = true;
+  }
 }
 
 function updateModePanels() {
@@ -139,7 +149,6 @@ async function handleImageFile(file) {
       await chrome.storage.local.set({ currentImage });
       showStatus(`已載入「${file.name}」，點擊下方按鈕即可替換背景`);
     } catch {
-      // 若單張超高解析度無壓縮原圖超過 10MB storage 配額，仍保留於記憶體中可直接一鍵替換
       showStatus(`已載入「${file.name}」（檔案較大僅於本次開啟期間有效），可直接點擊替換`);
     }
   } catch (err) {
@@ -163,6 +172,7 @@ async function saveCurrentDomainConfig() {
   domainConfigs[activeTabHostname] = {
     ...prev,
     targetMode: getRadioValue('targetMode', 'auto'),
+    candidateIndex: currentCandidateIndex,
     keyword: keywordInput.value.trim(),
     fit,
     position,
@@ -192,6 +202,7 @@ async function syncTabContext() {
   domainBadge.textContent = activeTabHostname;
 
   const site = domainConfigs[activeTabHostname] || {};
+  currentCandidateIndex = Number.isInteger(site.candidateIndex) ? site.candidateIndex : 0;
   setRadioValue('targetMode', site.targetMode || 'auto');
   updateModePanels();
 
@@ -208,7 +219,7 @@ async function syncTabContext() {
   }
 }
 
-async function applyWallpaperToActiveTab(isLiveAdjustment = false) {
+async function applyWallpaperToActiveTab(isLiveAdjustment = false, overrideCandidateIndex = null) {
   if (!activeImageDataUrl) {
     if (!isLiveAdjustment) showStatus('請先拖入或選取一張背景圖片', true);
     return;
@@ -218,6 +229,12 @@ async function applyWallpaperToActiveTab(isLiveAdjustment = false) {
   if (!tab) {
     if (!isLiveAdjustment) showStatus('請先切換到 http 或 https 網頁分頁再進行替換', true);
     return;
+  }
+
+  if (overrideCandidateIndex !== null) {
+    currentCandidateIndex = overrideCandidateIndex;
+  } else if (!isLiveAdjustment && getRadioValue('targetMode', 'auto') === 'auto') {
+    // 主動點擊「一鍵替換背景」時使用此網域已記憶的層級（預設 0 最推薦層）
   }
 
   await saveCurrentDomainConfig();
@@ -243,6 +260,7 @@ async function applyWallpaperToActiveTab(isLiveAdjustment = false) {
     const payload = {
       dataUrl: activeImageDataUrl,
       targetMode,
+      candidateIndex: currentCandidateIndex,
       keyword,
       pickedSelector,
       fit: getRadioValue('fitMode', 'cover'),
@@ -260,9 +278,19 @@ async function applyWallpaperToActiveTab(isLiveAdjustment = false) {
     const okResults = (execResults || []).map((r) => r?.result).filter((res) => res?.ok);
     if (okResults.length > 0) {
       isAppliedOnCurrentTab = true;
-      const totalCount = okResults.reduce((acc, r) => acc + (r.count || 0), 0);
-      const primaryLabel = okResults.find((r) => r.targetLabel)?.targetLabel || '主背景';
-      showStatus(`已替換背景：${primaryLabel}${totalCount > 1 ? `（共 ${totalCount} 處）` : ''}`);
+      const primaryRes = okResults.find((r) => r.targetLabel) || okResults[0];
+      const primaryLabel = primaryRes.targetLabel || '主背景';
+      totalDetectedCandidates = primaryRes.totalCandidates || 1;
+      currentCandidateIndex = primaryRes.usedCandidateIndex ?? 0;
+
+      await saveCurrentDomainConfig();
+
+      const layerInfo =
+        targetMode === 'auto' && totalDetectedCandidates > 1
+          ? { index: currentCandidateIndex, total: totalDetectedCandidates }
+          : null;
+
+      showStatus(`已替換：${primaryLabel}`, false, layerInfo);
     } else {
       const firstErr = (execResults || []).map((r) => r?.result?.message).find(Boolean);
       showStatus(firstErr || '未偵測到背景區塊，請切換至「點選區塊」直接點擊網頁背景', true);
@@ -280,10 +308,12 @@ async function restoreActiveTab() {
   }
 
   try {
+    currentCandidateIndex = 0;
     if (autoApplyToggle.checked) {
       autoApplyToggle.checked = false;
-      await saveCurrentDomainConfig();
     }
+    await saveCurrentDomainConfig();
+
     await ensureContentScript(tab.id);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
@@ -305,13 +335,13 @@ async function startElementPicker() {
 
   try {
     await ensureContentScript(tab.id);
-    pickBtnText.textContent = '請在左側網頁點擊目標背景（Esc 取消）';
+    pickBtnText.textContent = '請在網頁點擊背景（滾輪可切換上/下層）';
     await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
       func: (host) => globalThis.__WP_REPLACER_API__?.startPicker(host),
       args: [activeTabHostname]
     });
-    showStatus('請將滑鼠移到網頁上並點擊想替換的背景區塊');
+    showStatus('已穿透前景遮罩，移動滑鼠並點擊背景（滑動滾輪可切換上/下圖層）');
   } catch (err) {
     pickBtnText.textContent = '在網頁點選目標區塊';
     showStatus(`啟動點選模式失敗：${err.message || err}`, true);
@@ -335,7 +365,6 @@ fileInput.addEventListener('change', async () => {
   }
 });
 
-// 支援整個側邊欄視窗任意位置拖放圖片，不會誤觸瀏覽器直接開圖
 window.addEventListener('dragover', (e) => {
   e.preventDefault();
   dropZone.classList.add('drag-over');
@@ -398,25 +427,30 @@ applyBtn.addEventListener('click', async () => {
   await applyWallpaperToActiveTab(false);
 });
 
+cycleLayerBtn.addEventListener('click', async () => {
+  if (totalDetectedCandidates <= 1) return;
+  const nextIdx = (currentCandidateIndex + 1) % totalDetectedCandidates;
+  await applyWallpaperToActiveTab(false, nextIdx);
+});
+
 restoreBtn.addEventListener('click', async () => {
   await restoreActiveTab();
 });
 
-// 接收網頁端點選完成或取消通知
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === 'ELEMENT_PICKED') {
     pickBtnText.textContent = '重新點選目標區塊';
     pickedInfo.textContent = `已鎖定：${message.label || message.selector}`;
-    showStatus(`已鎖定區塊「${message.label || message.selector}」，點擊一鍵替換即可套用`);
+    showStatus(`已鎖定「${message.label || message.selector}」，點擊一鍵替換即可套用`);
   } else if (message?.type === 'PICKER_CANCELLED') {
     pickBtnText.textContent = '在網頁點選目標區塊';
     showStatus('已取消點選區塊');
   }
 });
 
-// 切換分頁或網址變更時自動同步目前網域設定
 chrome.tabs.onActivated.addListener(async () => {
   isAppliedOnCurrentTab = false;
+  cycleLayerBtn.hidden = true;
   await syncTabContext();
 });
 
@@ -426,7 +460,6 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
   }
 });
 
-// 初始化載入已儲存的圖片與網域設定
 (async () => {
   const { currentImage } = await chrome.storage.local.get('currentImage');
   if (currentImage?.dataUrl) {

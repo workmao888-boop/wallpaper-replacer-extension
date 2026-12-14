@@ -45,6 +45,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     const payload = {
       dataUrl: currentImage.dataUrl,
       targetMode: siteConfig.targetMode || 'auto',
+      candidateIndex: Number.isInteger(siteConfig.candidateIndex) ? siteConfig.candidateIndex : 0,
       keyword: siteConfig.keyword || '',
       pickedSelector: siteConfig.pickedSelector || '',
       fit: siteConfig.fit || globalFitSettings.fit || 'cover',
