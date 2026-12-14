@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "網頁背景一鍵替換工具",
+  "version": "1.0.0",
+  "description": "拖入圖片即可一鍵替換任意網站的 Web 桌面版或手機版背景圖，支援智慧偵測、點選區塊、即時對齊微調與依網域重整自動套用。",
+  "permissions": [
+    "sidePanel",
+    "tabs",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "action": {
+    "default_title": "開啟網頁背景替換工具",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel/sidepanel.html"
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}
