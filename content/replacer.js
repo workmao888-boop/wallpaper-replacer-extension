@@ -1,8 +1,8 @@
-// Universal Web & Mobile Background Replacer Engine v4
-// Hard-excludes logos/icons/captchas/widgets, supports left-aligned or centered H5 mobile views on desktop,
-// recognizes full-page gradient/class containers (e.g. .login-wrap.change_bg), and supports 1-click layer cycling.
+// Universal Web & Mobile Background Replacer Engine v5 (v2.0.0)
+// Supports multi-slot independent targets, Y-offset %, contain fill-color, dimming overlay,
+// instant hold-to-compare, right-click context menu replacement, toast feedback, and H5/Web smart detection.
 (() => {
-  const ENGINE_VERSION = 4;
+  const ENGINE_VERSION = 5;
   if (window.__WP_REPLACER_VERSION__ === ENGINE_VERSION && window.__WP_REPLACER_API__) {
     return;
   }
@@ -16,12 +16,13 @@
   const STYLE_TAG_ID = 'wp-replacer-override-styles';
   const OVERLAY_ID = 'wp-replacer-picker-overlay';
   const BANNER_ID = 'wp-replacer-picker-banner';
+  const TOAST_ID = 'wp-replacer-toast';
 
   const STRONG_BG_HINT_RE =
     /(background|wallpaper|change[-_]?bg|login[-_]?bg|mobile[-_]?bg|pc[-_]?bg|web[-_]?bg|page[-_]?bg|main[-_]?bg|site[-_]?bg|app[-_]?bg|hero[-_]?bg|banner[-_]?bg|backdrop|(^|[\s/._-])bg([\s0-9/._-]|$))/i;
-  const SOFT_BG_HINT_RE = /(login[-_]?wrap|contentwrap|page[-_]?wrap|app[-_]?wrap|hero|banner|cover|poster|skin|theme|star|planet|space)/i;
+  const SOFT_BG_HINT_RE =
+    /(login[-_]?wrap|contentwrap|page[-_]?wrap|app[-_]?wrap|hero|banner|cover|poster|skin|theme|star|planet|space)/i;
 
-  // 嚴格排除 Logo、圖示、驗證碼、懸浮球、按鈕、導覽列等小型 UI 元件，絕不可誤當成背景壁紙替換
   const UI_WIDGET_CLASS_EXCLUDE_RE =
     /(^|[^a-z0-9])(logo|brand[-_]?logo|site[-_]?logo|app[-_]?logo|icon|icons|avatar|captcha|verify[-_]?code|vcode|qrcode|qr[-_]?code|badge|btn|button|navbar|nav[-_]?bar|tabbar|tab[-_]?bar|toolbar|ball|balls|login[-_]?balls|dice|float[-_]?btn|kefu|service[-_]?btn)([^a-z0-9]|$)/i;
   const UI_WIDGET_FILE_EXCLUDE_RE =
@@ -37,26 +38,65 @@
     'background-color'
   ];
 
-  const originalImgBackup = new Map();
-  const originalInlineStyleBackup = new Map();
-  const hiddenElementBackup = new Map();
-  const injectedBackdrops = new Set();
+  // 每個插槽獨立管理自己的備份與規則，支援同頁多區塊同時替換互不干擾
+  const slotStates = new Map();
   const originalBgUrlMap = new WeakMap();
 
-  let activeBlobUrl = '';
   let nextTargetUid = 1;
   let domObserver = null;
   let isApplyingInternal = false;
-  let lastAppliedConfig = null;
+  let isComparingOriginal = false;
   let pickerCleanup = null;
+  let toastTimer = null;
+  let lastRightClick = { x: 0, y: 0, target: null };
 
-  function revokeActiveBlob() {
-    if (activeBlobUrl) {
-      try {
-        URL.revokeObjectURL(activeBlobUrl);
-      } catch {}
-      activeBlobUrl = '';
+  const onContextMenuCapture = (e) => {
+    lastRightClick = { x: e.clientX, y: e.clientY, target: e.target };
+  };
+  window.addEventListener('contextmenu', onContextMenuCapture, { capture: true, passive: true });
+
+  function createEmptySlotState(slotId) {
+    return {
+      slotId,
+      config: null,
+      resolvedUrl: '',
+      blobUrl: '',
+      imgBackups: new Map(),
+      inlineBackups: new Map(),
+      hiddenBackups: new Map(),
+      backdrops: new Set(),
+      cssRules: []
+    };
+  }
+
+  function showToast(text, isError = false) {
+    if (window !== window.top) return;
+    let el = document.getElementById(TOAST_ID);
+    if (!el) {
+      el = document.createElement('div');
+      el.id = TOAST_ID;
+      (document.body || document.documentElement).appendChild(el);
     }
+    el.style.cssText = [
+      'position: fixed !important',
+      'bottom: 20px !important',
+      'left: 50% !important',
+      'transform: translateX(-50%) !important',
+      'z-index: 2147483647 !important',
+      `background: ${isError ? '#7f1d1d' : '#18202c'} !important`,
+      'color: #ffffff !important',
+      'padding: 8px 16px !important',
+      'border-radius: 999px !important',
+      'font: 600 12.5px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important',
+      'box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32) !important',
+      'pointer-events: none !important',
+      'white-space: nowrap !important'
+    ].join(';');
+    el.textContent = text;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.remove();
+    }, 2400);
   }
 
   function hasCssUrl(str) {
@@ -105,7 +145,7 @@
     return false;
   }
 
-  async function resolveBestImageUrl(dataUrl) {
+  async function resolveBestImageUrl(dataUrl, slotState) {
     if (!dataUrl || !dataUrl.startsWith('data:')) return dataUrl;
 
     const testInMainDom = (testUrl) =>
@@ -144,8 +184,12 @@
       }
       const candidateBlobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
       if (await testInMainDom(candidateBlobUrl)) {
-        revokeActiveBlob();
-        activeBlobUrl = candidateBlobUrl;
+        if (slotState.blobUrl) {
+          try {
+            URL.revokeObjectURL(slotState.blobUrl);
+          } catch {}
+        }
+        slotState.blobUrl = candidateBlobUrl;
         return candidateBlobUrl;
       }
       URL.revokeObjectURL(candidateBlobUrl);
@@ -201,30 +245,78 @@
     return tag;
   }
 
-  function backupInlineBgStyles(el) {
-    if (originalInlineStyleBackup.has(el)) return;
-    const saved = {};
-    for (const prop of INLINE_BG_PROPS) {
-      saved[prop] = {
-        value: el.style.getPropertyValue(prop),
-        priority: el.style.getPropertyPriority(prop)
+  function rebuildCombinedStyleTag() {
+    const allRules = [];
+    if (!isComparingOriginal) {
+      for (const st of slotStates.values()) {
+        if (st.cssRules.length > 0) {
+          allRules.push(...st.cssRules);
+        }
+      }
+    }
+    if (allRules.length === 0) {
+      const tag = document.getElementById(STYLE_TAG_ID);
+      if (tag) tag.textContent = '';
+      return;
+    }
+    const tag = ensureStyleTag();
+    tag.textContent = allRules.join('\n');
+  }
+
+  function buildBgPropertyValues(imageUrl, fit, position, fixedAttachment, dimPercent) {
+    const att = fixedAttachment ? 'fixed' : 'scroll';
+    const dim = Math.max(0, Math.min(85, Number(dimPercent) || 0));
+    if (dim > 0) {
+      const alpha = (dim / 100).toFixed(3);
+      return {
+        bgImage: `linear-gradient(rgba(0, 0, 0, ${alpha}), rgba(0, 0, 0, ${alpha})), url("${imageUrl}")`,
+        bgSize: `100% 100%, ${fit}`,
+        bgPos: `center center, ${position}`,
+        bgRepeat: 'no-repeat, no-repeat',
+        bgAttach: `${att}, ${att}`
       };
     }
-    originalInlineStyleBackup.set(el, saved);
+    return {
+      bgImage: `url("${imageUrl}")`,
+      bgSize: fit,
+      bgPos: position,
+      bgRepeat: 'no-repeat',
+      bgAttach: att
+    };
   }
 
-  function applyInlineBgStyles(el, imageUrl, fit, position, fixedAttachment) {
-    backupInlineBgStyles(el);
-    el.style.setProperty('background-image', `url("${imageUrl}")`, 'important');
-    el.style.setProperty('background-size', fit, 'important');
-    el.style.setProperty('background-position', position, 'important');
-    el.style.setProperty('background-repeat', 'no-repeat', 'important');
-    el.style.setProperty('background-attachment', fixedAttachment ? 'fixed' : 'scroll', 'important');
+  function applyInlineBgToSlot(slotState, el, imageUrl, opts) {
+    if (!slotState.inlineBackups.has(el)) {
+      const saved = {};
+      for (const prop of INLINE_BG_PROPS) {
+        saved[prop] = {
+          value: el.style.getPropertyValue(prop),
+          priority: el.style.getPropertyPriority(prop)
+        };
+      }
+      slotState.inlineBackups.set(el, saved);
+    }
+
+    const vals = buildBgPropertyValues(
+      imageUrl,
+      opts.fit,
+      opts.position,
+      opts.fixedAttachment,
+      opts.dimPercent
+    );
+    el.style.setProperty('background-image', vals.bgImage, 'important');
+    el.style.setProperty('background-size', vals.bgSize, 'important');
+    el.style.setProperty('background-position', vals.bgPos, 'important');
+    el.style.setProperty('background-repeat', vals.bgRepeat, 'important');
+    el.style.setProperty('background-attachment', vals.bgAttach, 'important');
+    if (opts.useFillColor && opts.fillColor) {
+      el.style.setProperty('background-color', opts.fillColor, 'important');
+    }
   }
 
-  function hideDecorativeElement(el) {
-    if (!el || hiddenElementBackup.has(el)) return;
-    hiddenElementBackup.set(el, {
+  function hideDecorativeInSlot(slotState, el) {
+    if (!el || slotState.hiddenBackups.has(el)) return;
+    slotState.hiddenBackups.set(el, {
       opacityVal: el.style.getPropertyValue('opacity'),
       opacityPri: el.style.getPropertyPriority('opacity'),
       visVal: el.style.getPropertyValue('visibility'),
@@ -234,9 +326,9 @@
     el.style.setProperty('visibility', 'hidden', 'important');
   }
 
-  function backupAndReplaceImg(img, imageUrl, fit, position) {
+  function applyImgToSlot(slotState, img, imageUrl, opts) {
     getRememberedImgUrl(img);
-    if (!originalImgBackup.has(img)) {
+    if (!slotState.imgBackups.has(img)) {
       const pictureSources = [];
       if (img.parentElement?.tagName === 'PICTURE') {
         img.parentElement.querySelectorAll('source').forEach((srcEl) => {
@@ -247,20 +339,24 @@
           });
         });
       }
-      originalImgBackup.set(img, {
+      slotState.imgBackups.set(img, {
         hasSrc: img.hasAttribute('src'),
         src: img.getAttribute('src'),
         hasSrcset: img.hasAttribute('srcset'),
         srcset: img.getAttribute('srcset'),
         objectFit: img.style.getPropertyValue('object-fit'),
-        objectFitPriority: img.style.getPropertyPriority('object-fit'),
+        objectFitPri: img.style.getPropertyPriority('object-fit'),
         objectPosition: img.style.getPropertyValue('object-position'),
-        objectPositionPriority: img.style.getPropertyPriority('object-position'),
+        objectPositionPri: img.style.getPropertyPriority('object-position'),
+        bgColor: img.style.getPropertyValue('background-color'),
+        bgColorPri: img.style.getPropertyPriority('background-color'),
+        filter: img.style.getPropertyValue('filter'),
+        filterPri: img.style.getPropertyPriority('filter'),
         pictureSources
       });
     }
 
-    const backup = originalImgBackup.get(img);
+    const backup = slotState.imgBackups.get(img);
     backup.pictureSources.forEach(({ el }) => el.removeAttribute('srcset'));
     img.removeAttribute('srcset');
     if (img.getAttribute('src') !== imageUrl) {
@@ -270,33 +366,55 @@
       img.src = imageUrl;
     }
 
-    const imgObjectFit = fit === '100% 100%' ? 'fill' : fit;
+    const imgObjectFit = opts.fit === '100% 100%' ? 'fill' : opts.fit;
     img.style.setProperty('object-fit', imgObjectFit, 'important');
-    img.style.setProperty('object-position', position, 'important');
+    img.style.setProperty('object-position', opts.position, 'important');
+
+    if (opts.useFillColor && opts.fillColor) {
+      img.style.setProperty('background-color', opts.fillColor, 'important');
+    } else if (backup.bgColor) {
+      img.style.setProperty('background-color', backup.bgColor, backup.bgColorPri);
+    } else {
+      img.style.removeProperty('background-color');
+    }
+
+    const dim = Math.max(0, Math.min(85, Number(opts.dimPercent) || 0));
+    if (dim > 0) {
+      img.style.setProperty('filter', `brightness(${100 - dim}%)`, 'important');
+    } else if (backup.filter) {
+      img.style.setProperty('filter', backup.filter, backup.filterPri);
+    } else {
+      img.style.removeProperty('filter');
+    }
   }
 
-  function replaceMediaWithBackdrop(mediaEl, imageUrl, fit, position, fixedAttachment) {
+  function applyMediaBackdropToSlot(slotState, mediaEl, imageUrl, opts) {
     const cs = getComputedStyle(mediaEl);
     const zNum = parseInt(cs.zIndex, 10);
     if (!Number.isNaN(zNum) && zNum > 10 && cs.pointerEvents === 'none') {
-      hideDecorativeElement(mediaEl);
+      hideDecorativeInSlot(slotState, mediaEl);
       const fallbackRoot = findDeepestContentRoot();
       if (fallbackRoot) {
-        applyInlineBgStyles(fallbackRoot, imageUrl, fit, position, fixedAttachment);
+        applyInlineBgToSlot(slotState, fallbackRoot, imageUrl, opts);
       }
       return fallbackRoot || mediaEl;
     }
 
-    let backdrop = mediaEl.nextElementSibling;
-    if (!backdrop || backdrop.dataset?.wpMediaBackdrop !== 'true') {
-      backdrop = document.createElement('div');
-      backdrop.dataset.wpMediaBackdrop = 'true';
-      mediaEl.insertAdjacentElement('afterend', backdrop);
-      injectedBackdrops.add(backdrop);
-    }
+    const backdrop = document.createElement('div');
+    backdrop.dataset.wpMediaBackdrop = 'true';
+    mediaEl.insertAdjacentElement('afterend', backdrop);
+    slotState.backdrops.add(backdrop);
 
     const rect = mediaEl.getBoundingClientRect();
     const pos = cs.position === 'static' ? 'fixed' : cs.position;
+    const vals = buildBgPropertyValues(
+      imageUrl,
+      opts.fit,
+      opts.position,
+      opts.fixedAttachment,
+      opts.dimPercent
+    );
+
     backdrop.style.cssText = [
       `position: ${pos} !important`,
       `top: ${pos === 'fixed' ? '0px' : cs.top !== 'auto' ? cs.top : `${rect.top}px`} !important`,
@@ -305,108 +423,180 @@
       `height: ${pos === 'fixed' ? '100vh' : `${Math.max(rect.height, 300)}px`} !important`,
       `z-index: ${cs.zIndex === 'auto' ? '0' : cs.zIndex} !important`,
       'pointer-events: none !important',
-      `background-image: url("${imageUrl}") !important`,
-      `background-size: ${fit} !important`,
-      `background-position: ${position} !important`,
-      'background-repeat: no-repeat !important',
-      `background-attachment: ${fixedAttachment ? 'fixed' : 'scroll'} !important`
-    ].join(';');
+      `background-image: ${vals.bgImage} !important`,
+      `background-size: ${vals.bgSize} !important`,
+      `background-position: ${vals.bgPos} !important`,
+      `background-repeat: ${vals.bgRepeat} !important`,
+      `background-attachment: ${vals.bgAttach} !important`,
+      opts.useFillColor && opts.fillColor ? `background-color: ${opts.fillColor} !important` : ''
+    ]
+      .filter(Boolean)
+      .join(';');
 
-    hideDecorativeElement(mediaEl);
+    hideDecorativeInSlot(slotState, mediaEl);
     return mediaEl;
   }
 
-  function buildHighSpecificityCssRule(uid, pseudo, imageUrl, fit, position, fixedAttachment) {
+  function buildHighSpecificityCssRule(uid, pseudo, imageUrl, opts) {
     const attrChain = `[data-wp-target-id="${uid}"][data-wp-target-id="${uid}"][data-wp-target-id="${uid}"][data-wp-target-id="${uid}"]`;
     const p = pseudo || '';
     const selectors = [`html body ${attrChain}${p}`, `html${attrChain}${p}`, `body${attrChain}${p}`].join(',\n');
+    const vals = buildBgPropertyValues(
+      imageUrl,
+      opts.fit,
+      opts.position,
+      opts.fixedAttachment,
+      opts.dimPercent
+    );
+    const fillLine =
+      opts.useFillColor && opts.fillColor ? `background-color: ${opts.fillColor} !important;` : '';
 
     return `${selectors} {
   ${pseudo ? 'content: "" !important;' : ''}
-  background-image: url("${imageUrl}") !important;
-  background-size: ${fit} !important;
-  background-position: ${position} !important;
-  background-repeat: no-repeat !important;
-  background-attachment: ${fixedAttachment ? 'fixed' : 'scroll'} !important;
+  background-image: ${vals.bgImage} !important;
+  background-size: ${vals.bgSize} !important;
+  background-position: ${vals.bgPos} !important;
+  background-repeat: ${vals.bgRepeat} !important;
+  background-attachment: ${vals.bgAttach} !important;
+  ${fillLine}
 }`;
   }
 
-  function restoreImgOverrides() {
-    for (const [img, backup] of originalImgBackup.entries()) {
+  // 僅還原特定插槽在 DOM 上的修改（保留還是清除該插槽紀錄由 deleteRecord 決定）
+  function revertSlotDomEffects(slotState, revokeBlob = false) {
+    slotState.cssRules = [];
+
+    for (const [el, saved] of slotState.inlineBackups.entries()) {
+      for (const prop of INLINE_BG_PROPS) {
+        const item = saved[prop];
+        if (item?.value) el.style.setProperty(prop, item.value, item.priority);
+        else el.style.removeProperty(prop);
+      }
+    }
+    slotState.inlineBackups.clear();
+
+    for (const [el, saved] of slotState.hiddenBackups.entries()) {
+      if (saved.opacityVal) el.style.setProperty('opacity', saved.opacityVal, saved.opacityPri);
+      else el.style.removeProperty('opacity');
+      if (saved.visVal) el.style.setProperty('visibility', saved.visVal, saved.visPri);
+      else el.style.removeProperty('visibility');
+    }
+    slotState.hiddenBackups.clear();
+
+    for (const backdrop of slotState.backdrops) {
+      backdrop.remove();
+    }
+    slotState.backdrops.clear();
+
+    for (const [img, backup] of slotState.imgBackups.entries()) {
       if (backup.hasSrc) img.setAttribute('src', backup.src ?? '');
       else img.removeAttribute('src');
 
       if (backup.hasSrcset) img.setAttribute('srcset', backup.srcset ?? '');
       else img.removeAttribute('srcset');
 
-      if (backup.objectFit) {
-        img.style.setProperty('object-fit', backup.objectFit, backup.objectFitPriority);
-      } else {
-        img.style.removeProperty('object-fit');
-      }
+      if (backup.objectFit) img.style.setProperty('object-fit', backup.objectFit, backup.objectFitPri);
+      else img.style.removeProperty('object-fit');
+
       if (backup.objectPosition) {
-        img.style.setProperty('object-position', backup.objectPosition, backup.objectPositionPriority);
+        img.style.setProperty('object-position', backup.objectPosition, backup.objectPositionPri);
       } else {
         img.style.removeProperty('object-position');
       }
+
+      if (backup.bgColor) img.style.setProperty('background-color', backup.bgColor, backup.bgColorPri);
+      else img.style.removeProperty('background-color');
+
+      if (backup.filter) img.style.setProperty('filter', backup.filter, backup.filterPri);
+      else img.style.removeProperty('filter');
+
       backup.pictureSources.forEach(({ el, hasSrcset, srcset }) => {
         if (hasSrcset) el.setAttribute('srcset', srcset ?? '');
         else el.removeAttribute('srcset');
       });
     }
-    originalImgBackup.clear();
+    slotState.imgBackups.clear();
+
+    if (revokeBlob && slotState.blobUrl) {
+      try {
+        URL.revokeObjectURL(slotState.blobUrl);
+      } catch {}
+      slotState.blobUrl = '';
+    }
   }
 
-  function restorePreviousOverridesBeforeReapply() {
-    const tag = document.getElementById(STYLE_TAG_ID);
-    if (tag) tag.textContent = '';
-
-    for (const [el, saved] of originalInlineStyleBackup.entries()) {
-      for (const prop of INLINE_BG_PROPS) {
-        const item = saved[prop];
-        if (item?.value) {
-          el.style.setProperty(prop, item.value, item.priority);
-        } else {
-          el.style.removeProperty(prop);
-        }
-      }
+  function restoreSingleSlot(slotId) {
+    const st = slotStates.get(slotId);
+    if (!st) return { ok: true };
+    isApplyingInternal = true;
+    try {
+      revertSlotDomEffects(st, true);
+      slotStates.delete(slotId);
+      rebuildCombinedStyleTag();
+    } finally {
+      isApplyingInternal = false;
     }
-    originalInlineStyleBackup.clear();
-
-    for (const [el, saved] of hiddenElementBackup.entries()) {
-      if (saved.opacityVal) el.style.setProperty('opacity', saved.opacityVal, saved.opacityPri);
-      else el.style.removeProperty('opacity');
-      if (saved.visVal) el.style.setProperty('visibility', saved.visVal, saved.visPri);
-      else el.style.removeProperty('visibility');
-    }
-    hiddenElementBackup.clear();
-
-    for (const backdrop of injectedBackdrops) {
-      backdrop.remove();
-    }
-    injectedBackdrops.clear();
-
-    restoreImgOverrides();
+    return { ok: true };
   }
 
   function restoreAllChanges(stopObserver = true) {
     isApplyingInternal = true;
     try {
+      isComparingOriginal = false;
       if (stopObserver && domObserver) {
         domObserver.disconnect();
         domObserver = null;
-        lastAppliedConfig = null;
       }
-      restorePreviousOverridesBeforeReapply();
+      for (const st of slotStates.values()) {
+        revertSlotDomEffects(st, true);
+      }
+      slotStates.clear();
+
       const tag = document.getElementById(STYLE_TAG_ID);
       if (tag) tag.remove();
+
       document.querySelectorAll('[data-wp-target-id]').forEach((el) => {
         delete el.dataset.wpTargetId;
       });
-      revokeActiveBlob();
     } finally {
       isApplyingInternal = false;
     }
+    return { ok: true };
+  }
+
+  // 按住對比原圖／快捷鍵切換對比（暫時撤銷所有插槽視覺並於放開時秒速套回）
+  async function setCompareOriginal(showOriginal) {
+    if (slotStates.size === 0) return { ok: false };
+    isComparingOriginal = Boolean(showOriginal);
+    isApplyingInternal = true;
+    try {
+      if (isComparingOriginal) {
+        for (const st of slotStates.values()) {
+          revertSlotDomEffects(st, false);
+        }
+        rebuildCombinedStyleTag();
+      } else {
+        const configs = Array.from(slotStates.values())
+          .map((st) => st.config)
+          .filter(Boolean);
+        for (const cfg of configs) {
+          await applyWallpaper(cfg);
+        }
+      }
+    } finally {
+      isApplyingInternal = false;
+    }
+    return { ok: true, comparing: isComparingOriginal };
+  }
+
+  async function toggleCompareShortcut() {
+    if (slotStates.size === 0) {
+      showToast('尚未套用任何新背景，請先替換背景後再使用對比快捷鍵', true);
+      return;
+    }
+    const nextFlag = !isComparingOriginal;
+    await setCompareOriginal(nextFlag);
+    showToast(nextFlag ? '對比模式：目前顯示「原始背景」' : '已切回「替換後新背景」');
   }
 
   async function collectAllElementsNonBlocking() {
@@ -424,6 +614,7 @@
           el.id === OVERLAY_ID ||
           el.id === BANNER_ID ||
           el.id === STYLE_TAG_ID ||
+          el.id === TOAST_ID ||
           el.dataset?.wpMediaBackdrop === 'true'
         ) {
           continue;
@@ -446,7 +637,6 @@
     return valid;
   }
 
-  // 偵測 H5 手機版容器寬度（不論置中或靠左對齊，只要主應用根容器落在 280px~600px 且佔滿高度即自動對齊手機寬度）
   function detectAppViewport() {
     const vw = Math.max(1, window.innerWidth);
     const vh = Math.max(1, window.innerHeight);
@@ -552,7 +742,6 @@
 
       if (!fullChildren.length) break;
 
-      // 優先進入有背景色／背景圖／明確背景 class 的容器，不無故走進透明的內層排版 flex 容器（如 .autocontent）
       const paintedChild = fullChildren.find((c) => {
         const ccs = getComputedStyle(c);
         const cls = `${c.id || ''} ${typeof c.className === 'string' ? c.className : ''}`;
@@ -569,7 +758,6 @@
         continue;
       }
 
-      // 若目前 chosen 自身還是透明的（如 #app.wrap），才繼續往下找單一滿版子層
       const chosenCs = getComputedStyle(chosen);
       const chosenHasPaint =
         chosen !== document.body &&
@@ -616,63 +804,38 @@
 
     let score = appCoverage * 65;
 
-    // 1. 真實背景圖片與漸層底圖權重
-    if (hasRealImage) {
-      score += 38;
-    } else if (hasGradient) {
-      score += 16;
-    }
+    if (hasRealImage) score += 38;
+    else if (hasGradient) score += 16;
 
-    // 2. 滿版主壁紙加分（從頂端鋪滿高度與寬度）
     if (isFullPageContainer) {
       score += 56;
     } else if (box.top <= 48 && isFullAppWidth && box.height >= Math.max(220, vh * 0.3)) {
-      // 上半部大型主視覺 Hero Banner（必須至少達 220px 且超過畫面 30% 高度，排除頂部小型區塊）
       score += 24;
     }
 
-    // 3. 純裝飾底層（不含任何文字與表單的獨立全版背景層）加分
     if (decorative && (isFullPageContainer || box.height >= vh * 0.45)) {
       score += 32;
     }
 
     if (cs.position === 'fixed' || cs.position === 'absolute') {
-      if (Number.isNaN(zIndex) || zIndex <= 1) {
-        score += 18;
-      }
+      if (Number.isNaN(zIndex) || zIndex <= 1) score += 18;
     }
 
-    if (kind === 'img' && (cs.objectFit === 'cover' || cs.objectFit === 'fill')) {
-      score += 15;
-    }
-    if (kind === 'css' && (cs.backgroundSize === 'cover' || cs.backgroundSize.includes('100%'))) {
-      score += 15;
-    }
-    if (kind === 'css' && cs.backgroundRepeat === 'repeat' && cs.backgroundSize === 'auto') {
-      score -= 30;
-    }
+    if (kind === 'img' && (cs.objectFit === 'cover' || cs.objectFit === 'fill')) score += 15;
+    if (kind === 'css' && (cs.backgroundSize === 'cover' || cs.backgroundSize.includes('100%'))) score += 15;
+    if (kind === 'css' && cs.backgroundRepeat === 'repeat' && cs.backgroundSize === 'auto') score -= 30;
 
-    // 4. 明確背景命名（如 change_bg, login-bg, background, wallpaper）加分
     if (STRONG_BG_HINT_RE.test(urlHint) || STRONG_BG_HINT_RE.test(classAndId)) {
       score += 48;
     } else if (SOFT_BG_HINT_RE.test(urlHint) || SOFT_BG_HINT_RE.test(classAndId)) {
       score += 18;
     }
 
-    // 5. 嚴格扣分：非全螢幕的圓角登入卡片、下半部表單面板、局部小區塊（全螢幕主容器 isFullPageContainer 絕不扣分！）
     if (!isFullPageContainer) {
-      if (borderRadius >= 8) {
-        score -= 60;
-      }
-      if (box.top > vh * 0.22) {
-        score -= 42;
-      }
-      if (hasForm) {
-        score -= 65;
-      }
-      if (box.height < Math.max(220, vh * 0.3)) {
-        score -= 50;
-      }
+      if (borderRadius >= 8) score -= 60;
+      if (box.top > vh * 0.22) score -= 42;
+      if (hasForm) score -= 65;
+      if (box.height < Math.max(220, vh * 0.3)) score -= 50;
     }
 
     return {
@@ -696,9 +859,7 @@
     if (inner.box.top > Math.max(16, outer.box.top + 10)) return false;
     if (inner.box.height < outer.box.height * 0.9) return false;
 
-    if (inner.box.width >= outer.box.width * 0.94) {
-      return true;
-    }
+    if (inner.box.width >= outer.box.width * 0.94) return true;
 
     if (h5Column && (h5Column === inner.el || h5Column.contains(inner.el))) {
       const h5Rect = h5Column.getBoundingClientRect();
@@ -710,7 +871,6 @@
     return false;
   }
 
-  // 模式 1：智慧自動偵測 V4
   async function findAutoTargets(candidateIndex = 0) {
     const { vw, vh, appWidth, h5Column } = detectAppViewport();
     if (window !== window.top && (vw < 300 || vh < 300)) {
@@ -731,14 +891,11 @@
       const rect = el.getBoundingClientRect();
       const classAndId = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
 
-      // 1A. <img> 大型背景底圖（嚴格排除 Logo / Icon / 驗證碼 / 小圖）
       if (tag === 'IMG') {
         const origUrl = getRememberedImgUrl(el);
         if (isExcludedUiWidget(el, origUrl)) continue;
         if (rect.width >= minW && rect.height >= minH) {
-          if (el.naturalWidth > 0 && el.naturalWidth < 160 && el.naturalHeight < 160) {
-            continue;
-          }
+          if (el.naturalWidth > 0 && el.naturalWidth < 160 && el.naturalHeight < 160) continue;
           const cs = getComputedStyle(el);
           if (cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.02) {
             const cand = scoreBackgroundCandidate({
@@ -753,15 +910,12 @@
               appWidth,
               vh
             });
-            if (cand.score >= 55) {
-              scoredCandidates.push(cand);
-            }
+            if (cand.score >= 55) scoredCandidates.push(cand);
           }
         }
         continue;
       }
 
-      // 1B. <video> 或 <canvas> 全版動態背景
       if (tag === 'VIDEO' || tag === 'CANVAS') {
         if (isExcludedUiWidget(el)) continue;
         if (rect.width >= minW && rect.height >= minH) {
@@ -780,15 +934,12 @@
               vh
             });
             cand.score += 15;
-            if (cand.score >= 55) {
-              scoredCandidates.push(cand);
-            }
+            if (cand.score >= 55) scoredCandidates.push(cand);
           }
         }
         continue;
       }
 
-      // 1C. 元素自身與 ::before / ::after 的背景圖片，或全版命名背景容器（如 .login-wrap.change_bg 漸層/底色容器）
       for (const pseudo of [null, '::before', '::after']) {
         const origBg = getRememberedBgUrl(el, pseudo);
         if (isExcludedUiWidget(el, origBg)) continue;
@@ -826,9 +977,7 @@
           vh
         });
 
-        if (cand.score >= 55) {
-          scoredCandidates.push(cand);
-        }
+        if (cand.score >= 55) scoredCandidates.push(cand);
       }
     }
 
@@ -883,7 +1032,6 @@
       };
     }
 
-    // 1D. 頂層若僅為滿版 <iframe> 外殼，交由 iframe 內部腳本處理
     const fullScreenIframe = Array.from(document.querySelectorAll('iframe')).find((ifr) => {
       const r = ifr.getBoundingClientRect();
       return r.width >= vw * 0.85 && r.height >= vh * 0.8;
@@ -892,7 +1040,6 @@
       return { primary: [], decorativeOverlays: [], totalCandidates: 0, usedIndex: 0 };
     }
 
-    // 1E. 頁面完全無圖片或明確背景容器時，鎖定最深層有塗色的全版容器
     const fallbackRoot = findDeepestContentRoot();
     return {
       primary: fallbackRoot ? [{ kind: 'css', el: fallbackRoot, pseudo: null }] : [],
@@ -902,7 +1049,6 @@
     };
   }
 
-  // 模式 2：路徑／檔名關鍵字比對
   async function findKeywordTargets(keyword) {
     const lowerKey = keyword.toLowerCase();
     const matches = [];
@@ -932,15 +1078,8 @@
     return matches;
   }
 
-  // 模式 3：使用者點選鎖定之目標區塊
-  function findPickedTargets(pickedSelector) {
+  function resolveElementToTargetList(el) {
     const targets = [];
-    let el = document.querySelector('[data-wp-picked-live="true"]');
-    if (!el && pickedSelector) {
-      try {
-        el = document.querySelector(pickedSelector);
-      } catch {}
-    }
     if (!el) return targets;
 
     if (el.tagName === 'IMG') {
@@ -977,11 +1116,7 @@
         if (isExcludedUiWidget(media, media.getAttribute?.('src') || '')) continue;
         const mr = media.getBoundingClientRect();
         if (mr.width >= parentRect.width * 0.75 && mr.height >= Math.max(200, parentRect.height * 0.5)) {
-          if (media.tagName === 'IMG') {
-            targets.push({ kind: 'img', el: media, pseudo: null });
-          } else {
-            targets.push({ kind: 'media', el: media, pseudo: null });
-          }
+          targets.push({ kind: media.tagName === 'IMG' ? 'img' : 'media', el: media, pseudo: null });
           return targets;
         }
       }
@@ -989,6 +1124,16 @@
 
     targets.push({ kind: 'css', el, pseudo: null });
     return targets;
+  }
+
+  function findPickedTargets(pickedSelector, slotId) {
+    let el = document.querySelector(`[data-wp-picked-slot="${CSS.escape(slotId)}"]`);
+    if (!el && pickedSelector) {
+      try {
+        el = document.querySelector(pickedSelector);
+      } catch {}
+    }
+    return resolveElementToTargetList(el);
   }
 
   function describeElementShort(el, pseudo = null) {
@@ -1005,34 +1150,49 @@
 
   async function applyWallpaper(config) {
     const {
+      slotId = 'slot-1',
       dataUrl,
       targetMode = 'auto',
       candidateIndex = 0,
       keyword = '',
       pickedSelector = '',
       fit = 'cover',
-      position = 'center top',
+      position = 'center 0%',
+      useFillColor = false,
+      fillColor = '#141821',
+      dimPercent = 0,
       fixedAttachment = false,
-      keepObserving = false
+      keepObserving = false,
+      directElement = null
     } = config || {};
 
     if (!dataUrl) {
       return { ok: false, count: 0, message: '缺少圖片資料' };
     }
 
+    isComparingOriginal = false;
     isApplyingInternal = true;
     try {
-      restorePreviousOverridesBeforeReapply();
+      let slotState = slotStates.get(slotId);
+      if (!slotState) {
+        slotState = createEmptySlotState(slotId);
+        slotStates.set(slotId, slotState);
+      } else {
+        revertSlotDomEffects(slotState, false);
+        rebuildCombinedStyleTag();
+      }
 
       let targets = [];
       let decorativeOverlays = [];
       let totalCandidates = 1;
       let usedCandidateIndex = 0;
 
-      if (targetMode === 'keyword' && keyword) {
+      if (directElement) {
+        targets = resolveElementToTargetList(directElement);
+      } else if (targetMode === 'keyword' && keyword) {
         targets = await findKeywordTargets(keyword);
       } else if (targetMode === 'picked') {
-        targets = findPickedTargets(pickedSelector);
+        targets = findPickedTargets(pickedSelector, slotId);
       } else {
         const autoRes = await findAutoTargets(candidateIndex);
         targets = autoRes.primary;
@@ -1042,6 +1202,7 @@
       }
 
       if (!targets.length) {
+        slotStates.delete(slotId);
         return {
           ok: false,
           count: 0,
@@ -1052,42 +1213,54 @@
         };
       }
 
-      const bestUrl = await resolveBestImageUrl(dataUrl);
-      const cssRules = [];
+      const bestUrl = await resolveBestImageUrl(dataUrl, slotState);
+      slotState.resolvedUrl = bestUrl;
+
+      const styleOpts = {
+        fit,
+        position,
+        useFillColor,
+        fillColor,
+        dimPercent,
+        fixedAttachment
+      };
+
       const labels = [];
 
       await new Promise((resolve) => {
         requestAnimationFrame(() => {
           for (const item of targets) {
-            labels.push(describeElementShort(item.el, item.pseudo));
+            const r = item.el?.getBoundingClientRect?.() || { width: 0, height: 0 };
+            const sizeInfo = r.width && r.height ? ` (${Math.round(r.width)}×${Math.round(r.height)})` : '';
+            labels.push(`${describeElementShort(item.el, item.pseudo)}${sizeInfo}`);
             if (item.kind === 'img') {
-              backupAndReplaceImg(item.el, bestUrl, fit, position);
+              applyImgToSlot(slotState, item.el, bestUrl, styleOpts);
             } else if (item.kind === 'media') {
-              replaceMediaWithBackdrop(item.el, bestUrl, fit, position, fixedAttachment);
+              applyMediaBackdropToSlot(slotState, item.el, bestUrl, styleOpts);
             } else {
               const uid = ensureTargetUid(item.el);
               if (!item.pseudo) {
-                applyInlineBgStyles(item.el, bestUrl, fit, position, fixedAttachment);
+                applyInlineBgToSlot(slotState, item.el, bestUrl, styleOpts);
               }
-              cssRules.push(
-                buildHighSpecificityCssRule(uid, item.pseudo, bestUrl, fit, position, fixedAttachment)
+              slotState.cssRules.push(
+                buildHighSpecificityCssRule(uid, item.pseudo, bestUrl, styleOpts)
               );
             }
           }
 
           for (const overlayEl of decorativeOverlays) {
-            hideDecorativeElement(overlayEl);
+            hideDecorativeInSlot(slotState, overlayEl);
           }
 
-          if (cssRules.length > 0) {
-            const styleTag = ensureStyleTag();
-            styleTag.textContent = cssRules.join('\n');
-          }
+          rebuildCombinedStyleTag();
           resolve();
         });
       });
 
-      lastAppliedConfig = { ...config, candidateIndex: usedCandidateIndex };
+      const savedCfg = { ...config, candidateIndex: usedCandidateIndex };
+      delete savedCfg.directElement;
+      slotState.config = savedCfg;
+
       setupDomObserver(true, keepObserving);
 
       return {
@@ -1103,6 +1276,40 @@
     }
   }
 
+  // 右鍵選單「替換此區塊背景」與快捷鍵「切換下一張候選圖」
+  async function replaceRightClickedElement(dataUrl) {
+    const layers = collectLayersAtPoint(lastRightClick.x, lastRightClick.y);
+    const chosen = layers[0] || lastRightClick.target || document.body;
+    const selector = buildUniqueSelector(chosen);
+    const res = await applyWallpaper({
+      slotId: 'slot-context',
+      dataUrl,
+      targetMode: 'picked',
+      pickedSelector: selector,
+      directElement: chosen,
+      fit: 'cover',
+      position: 'center 0%'
+    });
+    if (res.ok) {
+      showToast(`已替換右鍵區塊背景：${res.targetLabel}`);
+    } else {
+      showToast(res.message || '替換失敗', true);
+    }
+    return res;
+  }
+
+  async function swapActiveSlotImage(dataUrl, name) {
+    const firstSlot = slotStates.values().next().value;
+    if (firstSlot?.config) {
+      const res = await applyWallpaper({ ...firstSlot.config, dataUrl });
+      if (res.ok) showToast(`已切換候選圖：${name}`);
+      return res;
+    }
+    const res = await applyWallpaper({ slotId: 'slot-1', dataUrl, targetMode: 'auto' });
+    if (res.ok) showToast(`已套用候選圖：${name}`);
+    return res;
+  }
+
   function setupDomObserver(guardAttributes, guardNavigation) {
     if (domObserver) {
       domObserver.disconnect();
@@ -1112,21 +1319,23 @@
 
     let debounceTimer = null;
     domObserver = new MutationObserver((mutations) => {
-      if (isApplyingInternal || !lastAppliedConfig) return;
+      if (isApplyingInternal || isComparingOriginal || slotStates.size === 0) return;
 
       let needsReapply = false;
       for (const m of mutations) {
         if (m.type === 'attributes') {
           const t = m.target;
-          if (t?.dataset?.wpTargetId || originalImgBackup.has(t)) {
+          const trackedImg = Array.from(slotStates.values()).some((st) => st.imgBackups.has(t));
+          if (t?.dataset?.wpTargetId || trackedImg) {
             needsReapply = true;
             break;
           }
         } else if (guardNavigation && m.type === 'childList' && m.addedNodes.length > 0) {
-          const anyTaggedConnected = Boolean(document.querySelector('[data-wp-target-id]'));
-          const anyImgConnected = Array.from(originalImgBackup.keys()).some((i) => i.isConnected);
-          const anyBackdropConnected = Array.from(injectedBackdrops).some((b) => b.isConnected);
-          if (!anyTaggedConnected && !anyImgConnected && !anyBackdropConnected) {
+          const anyTagged = Boolean(document.querySelector('[data-wp-target-id]'));
+          const anyImg = Array.from(slotStates.values()).some((st) =>
+            Array.from(st.imgBackups.keys()).some((i) => i.isConnected)
+          );
+          if (!anyTagged && !anyImg) {
             needsReapply = true;
             break;
           }
@@ -1135,11 +1344,15 @@
 
       if (needsReapply) {
         clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-          if (lastAppliedConfig && !isApplyingInternal) {
-            applyWallpaper(lastAppliedConfig);
+        debounceTimer = setTimeout(async () => {
+          if (isApplyingInternal || isComparingOriginal) return;
+          const configs = Array.from(slotStates.values())
+            .map((st) => st.config)
+            .filter(Boolean);
+          for (const cfg of configs) {
+            await applyWallpaper(cfg);
           }
-        }, 120);
+        }, 140);
       }
     });
 
@@ -1151,7 +1364,7 @@
     });
   }
 
-  // --- 穿透式點選區塊工具 V4（自動略過 Logo／小圖示／前景遮罩，直達底層背景，並支援滾輪換層） ---
+  // --- 穿透式點選區塊工具 ---
 
   function buildUniqueSelector(el) {
     if (!el || el.nodeType !== 1) return 'body';
@@ -1212,6 +1425,7 @@
         node.id === OVERLAY_ID ||
         node.id === BANNER_ID ||
         node.id === STYLE_TAG_ID ||
+        node.id === TOAST_ID ||
         node === document.documentElement ||
         node.tagName === 'HEAD' ||
         node.tagName === 'SCRIPT' ||
@@ -1227,7 +1441,7 @@
       }
 
       const r = node.getBoundingClientRect();
-      if (r.width < 180 || r.height < 160) continue;
+      if (r.width < 160 || r.height < 120) continue;
       if (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom) continue;
 
       const cls = `${node.id || ''} ${typeof node.className === 'string' ? node.className : ''}`;
@@ -1235,7 +1449,7 @@
         const area = r.width * r.height;
         const priority = area + (STRONG_BG_HINT_RE.test(cls) ? 400000 : 0);
         realBgLayers.push({ node, priority });
-      } else if (r.width >= 260 && r.height >= 200) {
+      } else if (r.width >= 240 && r.height >= 160) {
         containerLayers.push({ node, area: r.width * r.height });
       }
     }
@@ -1245,7 +1459,7 @@
 
     const ordered = [
       ...realBgLayers.map((x) => x.node),
-      ...containerLayers.slice(0, 4).map((x) => x.node)
+      ...containerLayers.slice(0, 5).map((x) => x.node)
     ];
 
     if (!ordered.length && document.body) {
@@ -1265,7 +1479,7 @@
     }
   }
 
-  function startPicker(hostname) {
+  function startPicker(scopeKey, slotId = 'slot-1') {
     if (window !== window.top && (window.innerWidth < 300 || window.innerHeight < 300)) {
       return { ok: false };
     }
@@ -1361,10 +1575,10 @@
       e.stopPropagation();
       const target = hoveredCandidate || collectLayersAtPoint(e.clientX, e.clientY)[0] || document.body;
 
-      document.querySelectorAll('[data-wp-picked-live]').forEach((node) => {
-        delete node.dataset.wpPickedLive;
+      document.querySelectorAll(`[data-wp-picked-slot="${CSS.escape(slotId)}"]`).forEach((node) => {
+        delete node.dataset.wpPickedSlot;
       });
-      target.dataset.wpPickedLive = 'true';
+      target.dataset.wpPickedSlot = slotId;
 
       const selector = buildUniqueSelector(target);
       const label = describeElementWithSize(target);
@@ -1374,7 +1588,9 @@
       cleanup();
       chrome.runtime.sendMessage({
         type: 'ELEMENT_PICKED',
-        hostname,
+        scopeKey,
+        hostname: location.hostname,
+        slotId,
         selector,
         label,
         detectedUrl
@@ -1398,47 +1614,16 @@
     return { ok: true };
   }
 
-  const onRuntimeMessage = (message, _sender, sendResponse) => {
-    if (message?.type === 'APPLY_WALLPAPER') {
-      (async () => {
-        try {
-          const result = await applyWallpaper(message.payload || {});
-          sendResponse(result);
-        } catch (err) {
-          sendResponse({ ok: false, message: err.message || String(err) });
-        }
-      })();
-      return true;
-    }
-
-    if (message?.type === 'RESTORE_WALLPAPER') {
-      restoreAllChanges(true);
-      sendResponse({ ok: true, message: '已還原頁面原始背景' });
-      return false;
-    }
-
-    if (message?.type === 'START_PICKER') {
-      sendResponse(startPicker(message.hostname || location.hostname));
-      return false;
-    }
-
-    if (message?.type === 'STOP_PICKER') {
-      stopPicker();
-      sendResponse({ ok: true });
-      return false;
-    }
-
-    return false;
-  };
-
-  chrome.runtime.onMessage.addListener(onRuntimeMessage);
-
   window.__WP_REPLACER_API__ = {
     apply: applyWallpaper,
-    restore: () => {
-      restoreAllChanges(true);
-      return { ok: true };
-    },
+    restore: () => restoreAllChanges(true),
+    restoreAll: () => restoreAllChanges(true),
+    restoreSlot: restoreSingleSlot,
+    setCompareOriginal,
+    toggleCompareShortcut,
+    replaceRightClickedElement,
+    swapActiveSlotImage,
+    showToast,
     startPicker,
     stopPicker
   };
@@ -1446,6 +1631,6 @@
   window.__WP_REPLACER_TEARDOWN__ = () => {
     stopPicker();
     restoreAllChanges(true);
-    chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+    window.removeEventListener('contextmenu', onContextMenuCapture, { capture: true });
   };
 })();

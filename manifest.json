@@ -1,13 +1,15 @@
 {
   "manifest_version": 3,
   "name": "網頁背景一鍵替換工具",
-  "version": "1.1.0",
-  "description": "拖入圖片即可一鍵替換任意網站的 Web 桌面版或手機版背景圖，支援智慧偵測、點選區塊、即時對齊微調與依網域重整自動套用。",
+  "version": "2.0.0",
+  "description": "支援多圖比稿、剪貼簿貼上、多區塊插槽、留白補底色、壓暗遮罩、按住對比原圖與一鍵預覽截圖的跨網域 Web／手機背景替換工具。",
   "permissions": [
     "sidePanel",
     "tabs",
     "scripting",
-    "storage"
+    "storage",
+    "unlimitedStorage",
+    "contextMenus"
   ],
   "host_permissions": [
     "http://*/*",
@@ -16,6 +18,19 @@
   "background": {
     "service_worker": "service-worker.js"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content/replacer.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
   "action": {
     "default_title": "開啟網頁背景替換工具",
     "default_icon": {
@@ -26,6 +41,22 @@
   },
   "side_panel": {
     "default_path": "sidepanel/sidepanel.html"
+  },
+  "commands": {
+    "toggle-compare": {
+      "suggested_key": {
+        "default": "Alt+Shift+B",
+        "mac": "Alt+Shift+B"
+      },
+      "description": "快速切換顯示新背景／原始背景對比"
+    },
+    "cycle-gallery-image": {
+      "suggested_key": {
+        "default": "Alt+Shift+N",
+        "mac": "Alt+Shift+N"
+      },
+      "description": "切換套用候選清單中的下一張背景圖"
+    }
   },
   "icons": {
     "16": "icons/icon-16.png",

@@ -1,4 +1,8 @@
-// Manifest V3 Service Worker — stateless (all state stored in chrome.storage.local)
+// Manifest V3 Service Worker v2.0.0 — stateless (all state stored in chrome.storage.local)
+
+const MENU_REPLACE_HERE = 'wp-replace-clicked-element';
+const MENU_COLLECT_IMAGE = 'wp-collect-image-to-gallery';
+const MENU_RESTORE_ALL = 'wp-restore-all-backgrounds';
 
 async function initPanelBehavior() {
   try {
@@ -8,68 +12,325 @@ async function initPanelBehavior() {
   }
 }
 
+async function setupContextMenus() {
+  try {
+    await chrome.contextMenus.removeAll();
+    chrome.contextMenus.create({
+      id: MENU_REPLACE_HERE,
+      title: '以目前選取的新圖替換此區塊背景',
+      contexts: ['page', 'frame', 'image', 'video']
+    });
+    chrome.contextMenus.create({
+      id: MENU_COLLECT_IMAGE,
+      title: '將此圖片收錄至背景候選清單',
+      contexts: ['image']
+    });
+    chrome.contextMenus.create({
+      id: MENU_RESTORE_ALL,
+      title: '還原此頁所有原始背景',
+      contexts: ['page', 'frame', 'image']
+    });
+  } catch (err) {
+    console.error('建立右鍵選單失敗:', err);
+  }
+}
+
 initPanelBehavior();
 
 chrome.runtime.onInstalled.addListener(async () => {
   await initPanelBehavior();
+  await setupContextMenus();
 });
 
-function extractHostname(url) {
-  if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) {
+// 依網址與實際視窗模式自動區分同網域下的「Web版」與「手機版」（即使同一個響應式網址如 /Login 也能各自綁定橫圖與直圖）
+async function resolveTabScopeKey(tab) {
+  const urlStr = tab?.url;
+  if (!urlStr || (!urlStr.startsWith('http://') && !urlStr.startsWith('https://'))) {
     return null;
   }
   try {
-    return new URL(url).hostname;
+    const u = new URL(urlStr);
+    const p = u.pathname.toLowerCase();
+    if (p === '/m' || p.startsWith('/m/') || p === '/mobile' || p.startsWith('/mobile/') || p === '/h5' || p.startsWith('/h5/')) {
+      return `${u.hostname} (手機版)`;
+    }
+    if (p === '/c' || p.startsWith('/c/') || p === '/pc' || p.startsWith('/pc/') || p === '/web' || p.startsWith('/web/')) {
+      return `${u.hostname} (Web版)`;
+    }
+    if (tab?.id) {
+      try {
+        const [{ result: isMobile } = {}] = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () =>
+            window.innerWidth <= 768 ||
+            Boolean(navigator.userAgentData?.mobile) ||
+            /Mobile|Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+        });
+        return `${u.hostname} (${isMobile ? '手機版' : 'Web版'})`;
+      } catch {}
+    }
+    return u.hostname;
   } catch {
     return null;
   }
 }
 
-// 當目標網域開啟「重整後自動套用」時，於頁面載入完成自動對主頁面與大型 iframe 注入並套用背景
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (changeInfo.status !== 'complete') return;
+function findImageById(gallery, activeImageId, currentImage, targetId) {
+  if (Array.isArray(gallery) && gallery.length > 0) {
+    if (targetId) {
+      const found = gallery.find((img) => img.id === targetId);
+      if (found?.dataUrl) return found;
+    }
+    if (activeImageId) {
+      const active = gallery.find((img) => img.id === activeImageId);
+      if (active?.dataUrl) return active;
+    }
+    if (gallery[0]?.dataUrl) return gallery[0];
+  }
+  return currentImage?.dataUrl ? currentImage : null;
+}
 
-  const hostname = extractHostname(tab?.url);
-  if (!hostname) return;
+async function ensureReplacerInjected(tabId) {
+  await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    files: ['content/replacer.js']
+  });
+}
 
-  try {
-    const { currentImage, domainConfigs = {}, globalFitSettings = {} } = await chrome.storage.local.get([
-      'currentImage',
-      'domainConfigs',
-      'globalFitSettings'
-    ]);
+async function applyAllSlotsForScope(tabId, scopeKey) {
+  const {
+    imageGallery = [],
+    activeImageId = '',
+    currentImage = null,
+    domainConfigs = {},
+    globalFitSettings = {}
+  } = await chrome.storage.local.get([
+    'imageGallery',
+    'activeImageId',
+    'currentImage',
+    'domainConfigs',
+    'globalFitSettings'
+  ]);
 
-    const siteConfig = domainConfigs[hostname];
-    if (!siteConfig?.autoApply || !currentImage?.dataUrl) return;
+  const uHostname = scopeKey.split(' ')[0];
+  const siteConfig = domainConfigs[scopeKey] || domainConfigs[uHostname];
+  if (!siteConfig?.autoApply) return;
+
+  await ensureReplacerInjected(tabId);
+
+  const slots = Array.isArray(siteConfig.slots) && siteConfig.slots.length > 0
+    ? siteConfig.slots
+    : [
+        {
+          slotId: 'slot-1',
+          boundImageId: siteConfig.boundImageId || activeImageId,
+          targetMode: siteConfig.targetMode || 'auto',
+          candidateIndex: Number.isInteger(siteConfig.candidateIndex) ? siteConfig.candidateIndex : 0,
+          keyword: siteConfig.keyword || '',
+          pickedSelector: siteConfig.pickedSelector || '',
+          fit: siteConfig.fit || globalFitSettings.fit || 'cover',
+          posY: siteConfig.posY ?? 0,
+          useFillColor: Boolean(siteConfig.useFillColor),
+          fillColor: siteConfig.fillColor || '#000000',
+          dimPercent: siteConfig.dimPercent ?? 0,
+          fixedAttachment: Boolean(siteConfig.fixedAttachment ?? globalFitSettings.fixedAttachment ?? false)
+        }
+      ];
+
+  for (const slot of slots) {
+    const imgObj = findImageById(imageGallery, activeImageId, currentImage, slot.boundImageId || siteConfig.boundImageId);
+    if (!imgObj?.dataUrl) continue;
 
     const payload = {
-      dataUrl: currentImage.dataUrl,
-      targetMode: siteConfig.targetMode || 'auto',
-      candidateIndex: Number.isInteger(siteConfig.candidateIndex) ? siteConfig.candidateIndex : 0,
-      keyword: siteConfig.keyword || '',
-      pickedSelector: siteConfig.pickedSelector || '',
-      fit: siteConfig.fit || globalFitSettings.fit || 'cover',
-      position: siteConfig.position || globalFitSettings.position || 'center top',
-      fixedAttachment: Boolean(siteConfig.fixedAttachment ?? globalFitSettings.fixedAttachment ?? false),
+      slotId: slot.slotId || 'slot-1',
+      dataUrl: imgObj.dataUrl,
+      targetMode: slot.targetMode || 'auto',
+      candidateIndex: Number.isInteger(slot.candidateIndex) ? slot.candidateIndex : 0,
+      keyword: slot.keyword || '',
+      pickedSelector: slot.pickedSelector || '',
+      fit: slot.fit || 'cover',
+      position: `center ${slot.posY ?? 0}%`,
+      useFillColor: Boolean(slot.useFillColor),
+      fillColor: slot.fillColor || imgObj.edgeColor || '#000000',
+      dimPercent: Number(slot.dimPercent) || 0,
+      fixedAttachment: Boolean(slot.fixedAttachment),
       keepObserving: true
     };
-
-    await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      files: ['content/replacer.js']
-    });
 
     await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       func: (cfg) => globalThis.__WP_REPLACER_API__?.apply(cfg),
       args: [payload]
     });
+  }
+}
+
+// 分頁重新整理完成後，自動依該網域／路徑（區分 Web 與手機版）套用各自綁定的多插槽背景
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (changeInfo.status !== 'complete') return;
+  const scopeKey = await resolveTabScopeKey(tab);
+  if (!scopeKey) return;
+
+  try {
+    await applyAllSlotsForScope(tabId, scopeKey);
   } catch {
-    // 受瀏覽器保護的系統頁面無法注入腳本，安全略過
+    // 系統內部頁面安全略過
   }
 });
 
-// 接收網頁端點選區塊完成事件並同步寫入 storage，並關閉其他框架中的點選遮罩
+// 輔助將外部圖片 Blob 轉為 Data URL 存入候選清單
+async function blobToDataUrl(blob) {
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  const mime = blob.type || 'image/png';
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+// 右鍵選單動作處理（皆附帶網頁端 Toast 視覺通知，符合使用者即時回饋規範）
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (!tab?.id || !tab.url || (!tab.url.startsWith('http://') && !tab.url.startsWith('https://'))) {
+    return;
+  }
+
+  try {
+    await ensureReplacerInjected(tab.id);
+
+    if (info.menuItemId === MENU_RESTORE_ALL) {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        func: () => {
+          globalThis.__WP_REPLACER_API__?.restoreAll();
+          globalThis.__WP_REPLACER_API__?.showToast('已還原此頁所有原始背景');
+        }
+      });
+      return;
+    }
+
+    if (info.menuItemId === MENU_COLLECT_IMAGE && info.srcUrl) {
+      const resp = await fetch(info.srcUrl);
+      const blob = await resp.blob();
+      const dataUrl = await blobToDataUrl(blob);
+      const cleanName = info.srcUrl.split('?')[0].split('/').pop() || '網頁圖片';
+      const newItem = {
+        id: `img-${Date.now()}`,
+        name: cleanName.slice(0, 40),
+        size: blob.size,
+        width: 0,
+        height: 0,
+        edgeColor: '#1a1d24',
+        dataUrl
+      };
+
+      const { imageGallery = [] } = await chrome.storage.local.get('imageGallery');
+      const updated = [newItem, ...imageGallery].slice(0, 8);
+      await chrome.storage.local.set({
+        imageGallery: updated,
+        activeImageId: newItem.id,
+        currentImage: newItem
+      });
+
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: (name) => globalThis.__WP_REPLACER_API__?.showToast(`已收錄圖片至候選清單：${name}`),
+        args: [newItem.name]
+      });
+      return;
+    }
+
+    if (info.menuItemId === MENU_REPLACE_HERE) {
+      const { imageGallery = [], activeImageId = '', currentImage = null } =
+        await chrome.storage.local.get(['imageGallery', 'activeImageId', 'currentImage']);
+      const imgObj = findImageById(imageGallery, activeImageId, currentImage, activeImageId);
+
+      if (!imgObj?.dataUrl) {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => globalThis.__WP_REPLACER_API__?.showToast('請先在右側背景替換面板拖入一張圖片', true)
+        });
+        return;
+      }
+
+      const targetFrameOption = typeof info.frameId === 'number' ? { tabId: tab.id, frameIds: [info.frameId] } : { tabId: tab.id };
+      await chrome.scripting.executeScript({
+        target: targetFrameOption,
+        func: (dataUrl) => globalThis.__WP_REPLACER_API__?.replaceRightClickedElement(dataUrl),
+        args: [imgObj.dataUrl]
+      });
+    }
+  } catch (err) {
+    console.error('右鍵選單操作失敗:', err);
+  }
+});
+
+// 鍵盤快捷鍵處理（Alt+Shift+B 快速切換原圖對比、Alt+Shift+N 切換下一張候選背景圖）
+chrome.commands.onCommand.addListener(async (command) => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id || !tab.url || (!tab.url.startsWith('http://') && !tab.url.startsWith('https://'))) {
+    return;
+  }
+
+  try {
+    await ensureReplacerInjected(tab.id);
+
+    if (command === 'toggle-compare') {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        func: () => globalThis.__WP_REPLACER_API__?.toggleCompareShortcut()
+      });
+      return;
+    }
+
+    if (command === 'cycle-gallery-image') {
+      const { imageGallery = [], activeImageId = '' } = await chrome.storage.local.get([
+        'imageGallery',
+        'activeImageId'
+      ]);
+      if (imageGallery.length === 0) {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => globalThis.__WP_REPLACER_API__?.showToast('候選清單尚無圖片，請先開啟面板拖入圖片', true)
+        });
+        return;
+      }
+
+      const curIdx = imageGallery.findIndex((x) => x.id === activeImageId);
+      const nextImg = imageGallery[(curIdx + 1) % imageGallery.length];
+      await chrome.storage.local.set({
+        activeImageId: nextImg.id,
+        currentImage: nextImg
+      });
+
+      const scopeKey = await resolveTabScopeKey(tab);
+      if (scopeKey) {
+        const { domainConfigs = {} } = await chrome.storage.local.get('domainConfigs');
+        const site = domainConfigs[scopeKey] || {};
+        site.boundImageId = nextImg.id;
+        if (Array.isArray(site.slots) && site.slots[0]) {
+          site.slots[0].boundImageId = nextImg.id;
+        }
+        domainConfigs[scopeKey] = site;
+        await chrome.storage.local.set({ domainConfigs });
+      }
+
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        func: (dataUrl, name) => {
+          globalThis.__WP_REPLACER_API__?.swapActiveSlotImage(dataUrl, name);
+        },
+        args: [nextImg.dataUrl, nextImg.name]
+      });
+    }
+  } catch (err) {
+    console.error('快捷鍵執行失敗:', err);
+  }
+});
+
+// 接收網頁端點選區塊完成事件並同步寫入指定插槽之 storage
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type !== 'ELEMENT_PICKED' && message?.type !== 'PICKER_CANCELLED') {
     return false;
@@ -85,16 +346,35 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       if (message.type === 'ELEMENT_PICKED') {
-        const hostname = extractHostname(sender?.tab?.url) || message.hostname;
-        if (hostname) {
+        const scopeKey = message.scopeKey || (await resolveTabScopeKey(sender?.tab)) || message.hostname;
+        const slotId = message.slotId || 'slot-1';
+        if (scopeKey) {
           const { domainConfigs = {} } = await chrome.storage.local.get('domainConfigs');
-          const prev = domainConfigs[hostname] || {};
-          domainConfigs[hostname] = {
-            ...prev,
+          const site = domainConfigs[scopeKey] || {};
+          const slots = Array.isArray(site.slots) && site.slots.length > 0
+            ? site.slots
+            : [{ slotId: 'slot-1', targetMode: 'picked' }];
+
+          const targetSlot = slots.find((s) => s.slotId === slotId);
+          if (targetSlot) {
+            targetSlot.targetMode = 'picked';
+            targetSlot.pickedSelector = message.selector || '';
+            targetSlot.pickedLabel = message.label || '';
+          } else {
+            slots.push({
+              slotId,
+              targetMode: 'picked',
+              pickedSelector: message.selector || '',
+              pickedLabel: message.label || ''
+            });
+          }
+
+          domainConfigs[scopeKey] = {
+            ...site,
+            slots,
             targetMode: 'picked',
             pickedSelector: message.selector || '',
-            pickedLabel: message.label || '',
-            pickedOriginalUrl: message.detectedUrl || ''
+            pickedLabel: message.label || ''
           };
           await chrome.storage.local.set({ domainConfigs });
         }
