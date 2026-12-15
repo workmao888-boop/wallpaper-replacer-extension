@@ -15,6 +15,7 @@ const domainBadge = document.getElementById('domain-badge');
 
 const galleryWrap = document.getElementById('gallery-wrap');
 const galleryCountEl = document.getElementById('gallery-count');
+const clearGalleryBtn = document.getElementById('clear-gallery-btn');
 const galleryStrip = document.getElementById('gallery-strip');
 const urlInput = document.getElementById('url-input');
 const urlLoadBtn = document.getElementById('url-load-btn');
@@ -56,6 +57,7 @@ let activeSlotId = 'slot-1';
 let isAppliedOnCurrentTab = false;
 let totalDetectedCandidates = 0;
 let liveSliderRaf = 0;
+let isSavingGalleryLocally = false;
 
 function createDefaultSlot(slotId, num) {
   return {
@@ -270,28 +272,35 @@ function renderGalleryAndPreview() {
   galleryStrip.textContent = '';
 
   for (const item of imageGallery) {
-    const thumb = document.createElement('div');
-    thumb.className = `thumb-item${item.id === activeImageId ? ' is-active' : ''}`;
-    thumb.setAttribute('role', 'listitem');
-    thumb.tabIndex = 0;
-    thumb.title = `${item.name}（點擊切換）`;
+    const card = document.createElement('div');
+    card.className = `thumb-card${item.id === activeImageId ? ' is-active' : ''}`;
+    card.setAttribute('role', 'listitem');
+
+    const selectBtn = document.createElement('button');
+    selectBtn.type = 'button';
+    selectBtn.className = 'thumb-select-btn';
+    selectBtn.title = `${item.name}（點擊切換，按 Delete 刪除）`;
+    selectBtn.setAttribute('aria-label', `切換至 ${item.name}`);
 
     const imgEl = document.createElement('img');
     imgEl.src = item.dataUrl;
     imgEl.alt = item.name;
-    thumb.appendChild(imgEl);
+    imgEl.draggable = false;
+    selectBtn.appendChild(imgEl);
 
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'thumb-del';
-    delBtn.title = '移除此候選圖';
-    delBtn.setAttribute('aria-label', `移除 ${item.name}`);
+    delBtn.title = `刪除「${item.name}」`;
+    delBtn.setAttribute('aria-label', `刪除 ${item.name}`);
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('width', '10');
-    svg.setAttribute('height', '10');
+    svg.setAttribute('width', '11');
+    svg.setAttribute('height', '11');
+    svg.setAttribute('fill', 'none');
     svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '2.5');
+    svg.setAttribute('stroke-width', '2.6');
+    svg.setAttribute('stroke-linecap', 'round');
     const l1 = document.createElementNS('http://www.w3.org/2000/svg', 'line');
     l1.setAttribute('x1', '18');
     l1.setAttribute('y1', '6');
@@ -306,7 +315,12 @@ function renderGalleryAndPreview() {
     svg.appendChild(l2);
     delBtn.appendChild(svg);
 
+    delBtn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+    });
+
     delBtn.addEventListener('click', async (e) => {
+      e.preventDefault();
       e.stopPropagation();
       await removeGalleryImage(item.id);
     });
@@ -327,25 +341,34 @@ function renderGalleryAndPreview() {
       }
     };
 
-    thumb.addEventListener('click', selectHandler);
-    thumb.addEventListener('keydown', async (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
+    selectBtn.addEventListener('click', selectHandler);
+    selectBtn.addEventListener('keydown', async (e) => {
+      if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
-        await selectHandler();
+        await removeGalleryImage(item.id);
       }
     });
 
-    galleryStrip.appendChild(thumb);
+    card.appendChild(selectBtn);
+    card.appendChild(delBtn);
+    galleryStrip.appendChild(card);
   }
 }
 
 async function persistGalleryState() {
   const activeImg = getActiveImage();
-  await chrome.storage.local.set({
-    imageGallery,
-    activeImageId: activeImg ? activeImg.id : '',
-    currentImage: activeImg || null
-  });
+  isSavingGalleryLocally = true;
+  try {
+    await chrome.storage.local.remove('currentImage');
+    await chrome.storage.local.set({
+      imageGallery,
+      activeImageId: activeImg ? activeImg.id : ''
+    });
+  } catch (err) {
+    console.warn('儲存圖庫至 storage 時發生容量限制:', err);
+  } finally {
+    isSavingGalleryLocally = false;
+  }
 }
 
 async function addImageEntry({ name, size, dataUrl }) {
@@ -377,12 +400,34 @@ async function addImageEntry({ name, size, dataUrl }) {
 }
 
 async function removeGalleryImage(id) {
+  const removed = imageGallery.find((x) => x.id === id);
   imageGallery = imageGallery.filter((x) => x.id !== id);
-  if (activeImageId === id) {
+  if (activeImageId === id || !imageGallery.some((x) => x.id === activeImageId)) {
     activeImageId = imageGallery[0]?.id || '';
+  }
+
+  for (const s of slots) {
+    if (s.boundImageId === id) {
+      s.boundImageId = activeImageId;
+    }
+  }
+
+  renderGalleryAndPreview();
+  await persistGalleryState();
+  await saveCurrentScopeConfig();
+  showStatus(removed ? `已刪除候選圖片「${removed.name}」` : '已刪除候選圖片');
+}
+
+async function clearAllGalleryImages() {
+  imageGallery = [];
+  activeImageId = '';
+  for (const s of slots) {
+    s.boundImageId = '';
   }
   renderGalleryAndPreview();
   await persistGalleryState();
+  await saveCurrentScopeConfig();
+  showStatus('已清空所有候選圖片');
 }
 
 async function handleImageFiles(fileList) {
@@ -895,6 +940,10 @@ window.addEventListener('paste', async (e) => {
   }
 });
 
+clearGalleryBtn.addEventListener('click', async () => {
+  await clearAllGalleryImages();
+});
+
 urlLoadBtn.addEventListener('click', async () => {
   await loadImageFromUrl(urlInput.value);
 });
@@ -1086,15 +1135,17 @@ chrome.runtime.onMessage.addListener(async (message) => {
   }
 });
 
-// 監聽右鍵收錄圖片或快捷鍵切圖導致的 storage 更新，即時同步側邊欄預覽
+// 監聽右鍵收錄圖片、其他視窗刪除或快捷鍵切圖導致的 storage 更新，即時同步側邊欄預覽
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'local') return;
-  if (changes.imageGallery || changes.activeImageId) {
-    if (changes.imageGallery?.newValue) {
-      imageGallery = changes.imageGallery.newValue;
+  if (area !== 'local' || isSavingGalleryLocally) return;
+  if ('imageGallery' in changes || 'activeImageId' in changes) {
+    if ('imageGallery' in changes) {
+      imageGallery = Array.isArray(changes.imageGallery.newValue)
+        ? changes.imageGallery.newValue
+        : [];
     }
-    if (changes.activeImageId?.newValue) {
-      activeImageId = changes.activeImageId.newValue;
+    if ('activeImageId' in changes) {
+      activeImageId = changes.activeImageId.newValue || imageGallery[0]?.id || '';
     }
     renderGalleryAndPreview();
   }
@@ -1116,9 +1167,9 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
 // 初始化（相容舊版 currentImage 自動升級至多圖候選清單）
 (async () => {
   const stored = await chrome.storage.local.get(['imageGallery', 'activeImageId', 'currentImage']);
-  if (Array.isArray(stored.imageGallery) && stored.imageGallery.length > 0) {
+  if (Array.isArray(stored.imageGallery)) {
     imageGallery = stored.imageGallery;
-    activeImageId = stored.activeImageId || imageGallery[0].id;
+    activeImageId = stored.activeImageId || imageGallery[0]?.id || '';
   } else if (stored.currentImage?.dataUrl) {
     const upgraded = {
       id: `img-migrated-${Date.now()}`,

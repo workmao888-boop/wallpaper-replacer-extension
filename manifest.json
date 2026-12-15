@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "網頁背景一鍵替換工具",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "支援多圖比稿、剪貼簿貼上、多區塊插槽、留白補底色、壓暗遮罩、按住對比原圖與一鍵預覽截圖的跨網域 Web／手機背景替換工具。",
   "permissions": [
     "sidePanel",

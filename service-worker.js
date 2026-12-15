@@ -230,8 +230,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       const updated = [newItem, ...imageGallery].slice(0, 8);
       await chrome.storage.local.set({
         imageGallery: updated,
-        activeImageId: newItem.id,
-        currentImage: newItem
+        activeImageId: newItem.id
       });
 
       await chrome.scripting.executeScript({
@@ -301,8 +300,7 @@ chrome.commands.onCommand.addListener(async (command) => {
       const curIdx = imageGallery.findIndex((x) => x.id === activeImageId);
       const nextImg = imageGallery[(curIdx + 1) % imageGallery.length];
       await chrome.storage.local.set({
-        activeImageId: nextImg.id,
-        currentImage: nextImg
+        activeImageId: nextImg.id
       });
 
       const scopeKey = await resolveTabScopeKey(tab);

@@ -307,62 +307,97 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+
+.gallery-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.clear-link-btn {
+  background: none;
+  border: none;
+  padding: 0 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--error-text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.clear-link-btn:hover {
+  text-decoration: underline;
 }
 
 .gallery-strip {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   overflow-x: auto;
-  padding-bottom: 3px;
+  padding: 5px 4px 4px 2px;
 }
 
-.thumb-item {
+.thumb-card {
   position: relative;
-  width: 48px;
-  height: 48px;
-  border-radius: 6px;
+  width: 52px;
+  height: 52px;
+  flex-shrink: 0;
+}
+
+.thumb-select-btn {
+  width: 100%;
+  height: 100%;
+  border-radius: 7px;
   border: 1.5px solid var(--border);
   background: var(--surface-muted);
   overflow: hidden;
   cursor: pointer;
-  flex-shrink: 0;
   padding: 0;
+  display: block;
 }
 
-.thumb-item.is-active {
+.thumb-card.is-active .thumb-select-btn {
   border-color: var(--primary);
   box-shadow: 0 0 0 1.5px var(--primary);
 }
 
-.thumb-item img {
+.thumb-select-btn img {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+  pointer-events: none;
 }
 
 .thumb-del {
   position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 16px;
-  height: 16px;
+  top: -5px;
+  right: -5px;
+  z-index: 3;
+  width: 20px;
+  height: 20px;
   border-radius: 999px;
-  border: none;
-  background: rgba(15, 20, 30, 0.78);
+  border: 1.5px solid var(--surface);
+  background: rgba(20, 24, 33, 0.92);
   color: #ffffff;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   padding: 0;
-  opacity: 0;
-  transition: opacity 0.12s ease;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  transition: background-color 0.12s ease, transform 0.1s ease;
 }
 
-.thumb-item:hover .thumb-del,
-.thumb-item:focus-within .thumb-del {
-  opacity: 1;
+.thumb-del:hover {
+  background: #dc2626;
+  transform: scale(1.08);
+}
+
+.thumb-del svg {
+  pointer-events: none;
 }
 
 /* URL Load Row */
