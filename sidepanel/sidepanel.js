@@ -67,6 +67,7 @@ let latestDownloadUrl =
   'https://github.com/workmao888-boop/wallpaper-replacer-extension/archive/refs/heads/main.zip';
 
 let isDiskManifestAlreadyUpdated = false;
+let lastSilentUpdateCheckAt = 0;
 
 // --- IndexedDB 儲存擴充功能資料夾授權 Handle（選過一次資料夾後，下次更新無需重選） ---
 
@@ -349,9 +350,15 @@ async function checkDiskManifestReady() {
 
 async function triggerUpdateCheck(manual = false) {
   if (await checkDiskManifestReady()) return;
+  if (!manual && Date.now() - lastSilentUpdateCheckAt < 60000) return;
+  lastSilentUpdateCheckAt = Date.now();
+
   try {
-    if (manual) showStatus('正在檢查 GitHub 最新版本...');
-    const res = await chrome.runtime.sendMessage({ type: 'CHECK_GITHUB_UPDATE' });
+    if (manual) showStatus('正在向 GitHub 檢查最新版本...');
+    const res = await chrome.runtime.sendMessage({
+      type: 'CHECK_GITHUB_UPDATE',
+      preferInstantApi: true
+    });
     renderUpdateBanner(res);
     if (manual) {
       if (!res?.ok) {
@@ -1427,7 +1434,7 @@ autoUpdateBtn.addEventListener('click', async () => {
 });
 
 window.addEventListener('focus', async () => {
-  await checkDiskManifestReady();
+  await triggerUpdateCheck(false);
 });
 
 copyShotBtn.addEventListener('click', async () => {
@@ -1468,9 +1475,13 @@ chrome.runtime.onMessage.addListener(async (message) => {
   }
 });
 
-// 監聽右鍵收錄圖片、其他視窗刪除或快捷鍵切圖導致的 storage 更新，即時同步側邊欄預覽
+// 監聽右鍵收錄圖片、其他視窗刪除、快捷鍵切圖或背景自動檢查到新版時的 storage 更新，即時同步側邊欄
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'local' || isSavingGalleryLocally) return;
+  if (area !== 'local') return;
+  if ('updateInfo' in changes) {
+    renderUpdateBanner(changes.updateInfo.newValue);
+  }
+  if (isSavingGalleryLocally) return;
   if ('imageGallery' in changes || 'activeImageId' in changes) {
     if ('imageGallery' in changes) {
       imageGallery = Array.isArray(changes.imageGallery.newValue)
@@ -1489,6 +1500,7 @@ chrome.tabs.onActivated.addListener(async () => {
   compareBtn.disabled = true;
   cycleLayerBtn.hidden = true;
   await syncTabContext();
+  await triggerUpdateCheck(false);
 });
 
 chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {

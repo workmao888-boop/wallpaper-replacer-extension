@@ -4,6 +4,8 @@ const MENU_REPLACE_HERE = 'wp-replace-clicked-element';
 const MENU_COLLECT_IMAGE = 'wp-collect-image-to-gallery';
 const MENU_RESTORE_ALL = 'wp-restore-all-backgrounds';
 const UPDATE_ALARM_NAME = 'wp-check-github-update';
+const GITHUB_API_MANIFEST_URL =
+  'https://api.github.com/repos/workmao888-boop/wallpaper-replacer-extension/contents/manifest.json?ref=main';
 const GITHUB_RAW_MANIFEST_URL =
   'https://raw.githubusercontent.com/workmao888-boop/wallpaper-replacer-extension/main/manifest.json';
 const GITHUB_ZIP_DOWNLOAD_URL =
@@ -23,16 +25,37 @@ function isNewerSemver(remoteVer, localVer) {
   return false;
 }
 
-async function checkGithubUpdate() {
+async function fetchRemoteManifestJson(preferInstantApi = false) {
+  if (preferInstantApi) {
+    try {
+      const apiResp = await fetch(`${GITHUB_API_MANIFEST_URL}&_=${Date.now()}`, {
+        cache: 'no-store',
+        headers: {
+          Accept: 'application/vnd.github.raw+json'
+        }
+      });
+      if (apiResp.ok) {
+        return await apiResp.json();
+      }
+    } catch {}
+  }
+
+  const rawResp = await fetch(`${GITHUB_RAW_MANIFEST_URL}?t=${Date.now()}`, {
+    cache: 'no-store'
+  });
+  if (!rawResp.ok) {
+    return null;
+  }
+  return await rawResp.json();
+}
+
+async function checkGithubUpdate(preferInstantApi = false) {
   const localVersion = chrome.runtime.getManifest().version;
   try {
-    const resp = await fetch(`${GITHUB_RAW_MANIFEST_URL}?t=${Date.now()}`, {
-      cache: 'no-store'
-    });
-    if (!resp.ok) {
+    const remoteManifest = await fetchRemoteManifestJson(preferInstantApi);
+    if (!remoteManifest) {
       return { ok: false, localVersion };
     }
-    const remoteManifest = await resp.json();
     const remoteVersion = String(remoteManifest?.version || '').trim();
     const hasUpdate = isNewerSemver(remoteVersion, localVersion);
 
@@ -61,7 +84,7 @@ async function checkGithubUpdate() {
 
 async function setupUpdateAlarm() {
   try {
-    await chrome.alarms.create(UPDATE_ALARM_NAME, { periodInMinutes: 180 });
+    await chrome.alarms.create(UPDATE_ALARM_NAME, { periodInMinutes: 5 });
   } catch {}
 }
 
@@ -97,9 +120,11 @@ async function setupContextMenus() {
 }
 
 initPanelBehavior();
+setupUpdateAlarm();
 
 chrome.runtime.onInstalled.addListener(async (details) => {
   await initPanelBehavior();
+setupUpdateAlarm();
   await setupContextMenus();
   await setupUpdateAlarm();
   await checkGithubUpdate();
@@ -439,7 +464,7 @@ chrome.commands.onCommand.addListener(async (command) => {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'CHECK_GITHUB_UPDATE') {
     (async () => {
-      const res = await checkGithubUpdate();
+      const res = await checkGithubUpdate(Boolean(message.preferInstantApi));
       sendResponse(res);
     })();
     return true;
