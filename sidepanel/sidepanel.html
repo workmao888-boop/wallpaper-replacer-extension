@@ -16,13 +16,13 @@
         <path d="m21 15-4.5-4.5a2 2 0 0 0-2.8 0L6 18"></path>
       </svg>
       <h1 class="title">背景替換工具</h1>
-      <button id="version-btn" type="button" class="version-pill" title="點擊檢查是否有新版本">v2.1.0</button>
+      <button id="version-btn" type="button" class="version-pill" title="點擊檢查是否有新版本">v2.2.0</button>
     </div>
     <span id="domain-badge" class="domain-badge" title="目前分頁獨立記憶範圍">未連線網頁</span>
   </header>
 
   <main class="container">
-    <!-- 新版自動提醒橫幅（有新版時自動顯示） -->
+    <!-- 新版自動提醒橫幅（面板內直接一鍵寫入更新並自動重載，免執行外部腳本） -->
     <div id="update-banner" class="update-banner" hidden>
       <div class="update-info">
         <div class="update-title-row">
@@ -33,11 +33,10 @@
           </svg>
           <span id="update-title" class="update-title">發現新版本</span>
         </div>
-        <span id="update-hint" class="update-hint">雙擊資料夾內「點我一鍵更新」即可自動重載升級</span>
+        <span id="update-hint" class="update-hint">點擊右側按鈕並選取本擴充功能資料夾，即可自動更新並重載</span>
       </div>
       <div class="update-actions">
-        <button id="download-update-btn" type="button" class="btn btn-mini">下載新版</button>
-        <button id="reload-ext-btn" type="button" class="btn btn-update">立即重載</button>
+        <button id="auto-update-btn" type="button" class="btn btn-update">一鍵自動更新</button>
       </div>
     </div>
     <!-- 1. 多圖候選素材區：支援多檔拖放、Cmd+V 貼上與線上網址 -->

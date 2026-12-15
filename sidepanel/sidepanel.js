@@ -16,8 +16,7 @@ const versionBtn = document.getElementById('version-btn');
 const updateBanner = document.getElementById('update-banner');
 const updateTitle = document.getElementById('update-title');
 const updateHint = document.getElementById('update-hint');
-const downloadUpdateBtn = document.getElementById('download-update-btn');
-const reloadExtBtn = document.getElementById('reload-ext-btn');
+const autoUpdateBtn = document.getElementById('auto-update-btn');
 
 const galleryWrap = document.getElementById('gallery-wrap');
 const galleryCountEl = document.getElementById('gallery-count');
@@ -67,19 +66,268 @@ let isSavingGalleryLocally = false;
 let latestDownloadUrl =
   'https://github.com/workmao888-boop/wallpaper-replacer-extension/archive/refs/heads/main.zip';
 
+let isDiskManifestAlreadyUpdated = false;
+
+// --- IndexedDB 儲存擴充功能資料夾授權 Handle（選過一次資料夾後，下次更新無需重選） ---
+
+function openUpdaterDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('wp_extension_updater_db', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('handles')) {
+        db.createObjectStore('handles');
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function getSavedExtDirHandle() {
+  try {
+    const db = await openUpdaterDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction('handles', 'readonly');
+      const req = tx.objectStore('handles').get('ext_dir');
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function saveExtDirHandle(handle) {
+  try {
+    const db = await openUpdaterDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('handles', 'readwrite');
+      tx.objectStore('handles').put(handle, 'ext_dir');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {}
+}
+
+async function clearSavedExtDirHandle() {
+  try {
+    const db = await openUpdaterDb();
+    await new Promise((resolve) => {
+      const tx = db.transaction('handles', 'readwrite');
+      tx.objectStore('handles').delete('ext_dir');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {}
+}
+
+async function resolveValidExtensionSubdir(dirHandle) {
+  const checkManifestIn = async (h) => {
+    try {
+      const fh = await h.getFileHandle('manifest.json');
+      const file = await fh.getFile();
+      const parsed = JSON.parse(await file.text());
+      if (parsed?.manifest_version === 3 && parsed?.side_panel?.default_path === 'sidepanel/sidepanel.html') {
+        return h;
+      }
+    } catch {}
+    return null;
+  };
+
+  const direct = await checkManifestIn(dirHandle);
+  if (direct) return direct;
+
+  for (const subName of ['wallpaper-replacer-extension-main', 'wallpaper-replacer-extension']) {
+    try {
+      const sub = await dirHandle.getDirectoryHandle(subName);
+      const validSub = await checkManifestIn(sub);
+      if (validSub) return validSub;
+    } catch {}
+  }
+  return null;
+}
+
+// 純瀏覽器原生 DecompressionStream 解壓縮 GitHub ZIP（免外部腳本、零系統 Gatekeeper 阻擋警告）
+async function extractGithubZipBuffer(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  const view = new DataView(arrayBuffer);
+  const decoder = new TextDecoder('utf-8');
+
+  let eocdPos = -1;
+  const minPos = Math.max(0, bytes.length - 65557);
+  for (let p = bytes.length - 22; p >= minPos; p--) {
+    if (view.getUint32(p, true) === 0x06054b50) {
+      eocdPos = p;
+      break;
+    }
+  }
+  if (eocdPos === -1) {
+    throw new Error('更新包 ZIP 格式無法解析');
+  }
+
+  const totalEntries = view.getUint16(eocdPos + 10, true);
+  let cdPtr = view.getUint32(eocdPos + 16, true);
+  const files = [];
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (view.getUint32(cdPtr, true) !== 0x02014b50) {
+      throw new Error('ZIP 目錄標頭損毀');
+    }
+    const method = view.getUint16(cdPtr + 10, true);
+    const compSize = view.getUint32(cdPtr + 20, true);
+    const nameLen = view.getUint16(cdPtr + 28, true);
+    const extraLen = view.getUint16(cdPtr + 30, true);
+    const commentLen = view.getUint16(cdPtr + 32, true);
+    const localOffset = view.getUint32(cdPtr + 42, true);
+
+    const rawName = decoder.decode(bytes.subarray(cdPtr + 46, cdPtr + 46 + nameLen));
+    cdPtr += 46 + nameLen + extraLen + commentLen;
+
+    if (rawName.endsWith('/')) continue;
+    const slashIdx = rawName.indexOf('/');
+    const relPath = slashIdx >= 0 ? rawName.slice(slashIdx + 1) : rawName;
+    if (!relPath || relPath.startsWith('.git/') || relPath.includes('..')) continue;
+
+    if (view.getUint32(localOffset, true) !== 0x04034b50) {
+      throw new Error('ZIP 檔案區段標頭損毀');
+    }
+    const lNameLen = view.getUint16(localOffset + 26, true);
+    const lExtraLen = view.getUint16(localOffset + 28, true);
+    const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    const compSlice = bytes.subarray(dataStart, dataStart + compSize);
+
+    let contentBytes;
+    if (method === 0) {
+      contentBytes = compSlice;
+    } else if (method === 8) {
+      const ds = new DecompressionStream('deflate-raw');
+      const decompressedStream = new Blob([compSlice]).stream().pipeThrough(ds);
+      const ab = await new Response(decompressedStream).arrayBuffer();
+      contentBytes = new Uint8Array(ab);
+    } else {
+      throw new Error(`不支援的壓縮格式 (${method})`);
+    }
+
+    files.push({ relPath, contentBytes });
+  }
+
+  return files;
+}
+
+async function writeExtractedFilesToDirectory(rootDirHandle, files) {
+  // 將 manifest.json 排在最後一個寫入，確保所有檔案皆完整更新後才切換版本號
+  const ordered = [
+    ...files.filter((f) => f.relPath !== 'manifest.json'),
+    ...files.filter((f) => f.relPath === 'manifest.json')
+  ];
+
+  for (const { relPath, contentBytes } of ordered) {
+    const parts = relPath.split('/').filter(Boolean);
+    const fileName = parts.pop();
+    if (!fileName) continue;
+
+    let curDir = rootDirHandle;
+    for (const dirName of parts) {
+      curDir = await curDir.getDirectoryHandle(dirName, { create: true });
+    }
+
+    const fileHandle = await curDir.getFileHandle(fileName, { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(contentBytes);
+    await writable.close();
+  }
+}
+
+async function performInBrowserOneClickUpdate() {
+  if (isDiskManifestAlreadyUpdated) {
+    await chrome.runtime.sendMessage({ type: 'OPEN_EXT_AND_RELOAD' });
+    return;
+  }
+
+  // 1. 於使用者點擊手勢當下立即取得資料夾寫入授權（優先重用已記憶的資料夾 Handle）
+  let targetDir = null;
+  try {
+    const saved = await getSavedExtDirHandle();
+    if (saved) {
+      const perm = await saved.requestPermission({ mode: 'readwrite' });
+      if (perm === 'granted') {
+        targetDir = await resolveValidExtensionSubdir(saved);
+      }
+    }
+
+    if (!targetDir) {
+      const picked = await window.showDirectoryPicker({
+        id: 'wp-ext-install-dir',
+        mode: 'readwrite'
+      });
+      targetDir = await resolveValidExtensionSubdir(picked);
+      if (!targetDir) {
+        await clearSavedExtDirHandle();
+        showStatus('所選資料夾內找不到本擴充功能的 manifest.json，請選取擴充功能本身的資料夾', true);
+        return;
+      }
+      await saveExtDirHandle(targetDir);
+    }
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      showStatus('已取消選取更新資料夾');
+      return;
+    }
+    if (err?.name === 'SecurityError') {
+      showStatus(
+        'Chrome 安全限制無法直接寫入「下載項目 (Downloads)」，請先將擴充功能資料夾移至「桌面」或「文件」並於 chrome://extensions 重新載入，之後即可永久一鍵自動更新！',
+        true
+      );
+      return;
+    }
+    showStatus(`取得資料夾寫入權限失敗：${err?.message || err}`, true);
+    return;
+  }
+
+  // 2. 直接在 Chrome 內下載最新 ZIP 並解壓寫入資料夾，完成後自動跳轉管理頁並重載生效
+  autoUpdateBtn.disabled = true;
+  autoUpdateBtn.textContent = '更新中...';
+  try {
+    showStatus('正在從 GitHub 下載最新版本並寫入資料夾...');
+    const zipResp = await fetch(`${latestDownloadUrl}?t=${Date.now()}`, { cache: 'no-store' });
+    if (!zipResp.ok) {
+      throw new Error(`下載失敗 (HTTP ${zipResp.status})`);
+    }
+
+    const zipBuffer = await zipResp.arrayBuffer();
+    const extractedFiles = await extractGithubZipBuffer(zipBuffer);
+    if (extractedFiles.length === 0) {
+      throw new Error('更新包內容為空');
+    }
+
+    await writeExtractedFilesToDirectory(targetDir, extractedFiles);
+    await chrome.storage.local.remove('updateInfo');
+    showStatus('更新寫入完成！正在自動重新載入擴充功能...');
+
+    await chrome.runtime.sendMessage({ type: 'OPEN_EXT_AND_RELOAD' });
+  } catch (err) {
+    autoUpdateBtn.disabled = false;
+    autoUpdateBtn.textContent = '一鍵自動更新';
+    showStatus(`自動更新失敗：${err?.message || err}`, true);
+  }
+}
+
 function renderUpdateBanner(info) {
   const localVer = chrome.runtime.getManifest().version;
   versionBtn.textContent = `v${localVer}`;
   if (info?.hasUpdate && info.remoteVersion && info.remoteVersion !== localVer) {
+    isDiskManifestAlreadyUpdated = false;
     updateTitle.textContent = `發現新版本 v${info.remoteVersion}`;
+    updateHint.textContent = '點擊右側按鈕並選取本擴充功能資料夾，即可直接更新並自動重載';
+    autoUpdateBtn.textContent = '一鍵自動更新';
     if (info.downloadUrl) latestDownloadUrl = info.downloadUrl;
     updateBanner.hidden = false;
-  } else {
+  } else if (!isDiskManifestAlreadyUpdated) {
     updateBanner.hidden = true;
   }
 }
 
-// 檢查本機硬碟上的 manifest.json 是否已經被一鍵更新腳本覆蓋為新版本
 async function checkDiskManifestReady() {
   try {
     const loadedVer = chrome.runtime.getManifest().version;
@@ -87,13 +335,15 @@ async function checkDiskManifestReady() {
     if (!resp.ok) return false;
     const diskManifest = await resp.json();
     if (diskManifest?.version && diskManifest.version !== loadedVer) {
+      isDiskManifestAlreadyUpdated = true;
       updateTitle.textContent = `新版 v${diskManifest.version} 檔案已就緒`;
-      updateHint.textContent = '點擊右側「立即重載」即可套用新版並跳轉確認';
-      downloadUpdateBtn.hidden = true;
+      updateHint.textContent = '點擊右側按鈕即可立即重載套用新版';
+      autoUpdateBtn.textContent = '立即重載';
       updateBanner.hidden = false;
       return true;
     }
   } catch {}
+  isDiskManifestAlreadyUpdated = false;
   return false;
 }
 
@@ -102,13 +352,12 @@ async function triggerUpdateCheck(manual = false) {
   try {
     if (manual) showStatus('正在檢查 GitHub 最新版本...');
     const res = await chrome.runtime.sendMessage({ type: 'CHECK_GITHUB_UPDATE' });
-    downloadUpdateBtn.hidden = false;
     renderUpdateBanner(res);
     if (manual) {
       if (!res?.ok) {
         showStatus('目前無法連線檢查更新，請稍後再試', true);
       } else if (res.hasUpdate) {
-        showStatus(`發現新版本 v${res.remoteVersion}！雙擊資料夾內「點我一鍵更新」即可自動重載升級`);
+        showStatus(`發現新版本 v${res.remoteVersion}！請點擊上方「一鍵自動更新」直接升級`);
       } else {
         showStatus(`目前已是最新版本（v${res.localVersion}）`);
       }
@@ -1170,12 +1419,8 @@ versionBtn.addEventListener('click', async () => {
   await triggerUpdateCheck(true);
 });
 
-downloadUpdateBtn.addEventListener('click', async () => {
-  await chrome.tabs.create({ url: latestDownloadUrl, active: true });
-});
-
-reloadExtBtn.addEventListener('click', async () => {
-  await chrome.runtime.sendMessage({ type: 'OPEN_EXT_AND_RELOAD' });
+autoUpdateBtn.addEventListener('click', async () => {
+  await performInBrowserOneClickUpdate();
 });
 
 window.addEventListener('focus', async () => {
