@@ -3,6 +3,67 @@
 const MENU_REPLACE_HERE = 'wp-replace-clicked-element';
 const MENU_COLLECT_IMAGE = 'wp-collect-image-to-gallery';
 const MENU_RESTORE_ALL = 'wp-restore-all-backgrounds';
+const UPDATE_ALARM_NAME = 'wp-check-github-update';
+const GITHUB_RAW_MANIFEST_URL =
+  'https://raw.githubusercontent.com/workmao888-boop/wallpaper-replacer-extension/main/manifest.json';
+const GITHUB_ZIP_DOWNLOAD_URL =
+  'https://github.com/workmao888-boop/wallpaper-replacer-extension/archive/refs/heads/main.zip';
+
+function isNewerSemver(remoteVer, localVer) {
+  if (!remoteVer || !localVer) return false;
+  const rParts = String(remoteVer).trim().replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const lParts = String(localVer).trim().replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(rParts.length, lParts.length);
+  for (let i = 0; i < len; i++) {
+    const r = rParts[i] || 0;
+    const l = lParts[i] || 0;
+    if (r > l) return true;
+    if (r < l) return false;
+  }
+  return false;
+}
+
+async function checkGithubUpdate() {
+  const localVersion = chrome.runtime.getManifest().version;
+  try {
+    const resp = await fetch(`${GITHUB_RAW_MANIFEST_URL}?t=${Date.now()}`, {
+      cache: 'no-store'
+    });
+    if (!resp.ok) {
+      return { ok: false, localVersion };
+    }
+    const remoteManifest = await resp.json();
+    const remoteVersion = String(remoteManifest?.version || '').trim();
+    const hasUpdate = isNewerSemver(remoteVersion, localVersion);
+
+    const updateInfo = {
+      hasUpdate,
+      localVersion,
+      remoteVersion: remoteVersion || localVersion,
+      downloadUrl: GITHUB_ZIP_DOWNLOAD_URL,
+      checkedAt: Date.now()
+    };
+
+    await chrome.storage.local.set({ updateInfo });
+
+    if (hasUpdate) {
+      await chrome.action.setBadgeText({ text: 'NEW' });
+      await chrome.action.setBadgeBackgroundColor({ color: '#dc2626' });
+    } else {
+      await chrome.action.setBadgeText({ text: '' });
+    }
+
+    return { ok: true, ...updateInfo };
+  } catch {
+    return { ok: false, localVersion };
+  }
+}
+
+async function setupUpdateAlarm() {
+  try {
+    await chrome.alarms.create(UPDATE_ALARM_NAME, { periodInMinutes: 180 });
+  } catch {}
+}
 
 async function initPanelBehavior() {
   try {
@@ -40,6 +101,19 @@ initPanelBehavior();
 chrome.runtime.onInstalled.addListener(async () => {
   await initPanelBehavior();
   await setupContextMenus();
+  await setupUpdateAlarm();
+  await checkGithubUpdate();
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  await setupUpdateAlarm();
+  await checkGithubUpdate();
+});
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm?.name === UPDATE_ALARM_NAME) {
+    await checkGithubUpdate();
+  }
 });
 
 // 依網址與實際視窗模式自動區分同網域下的「Web版」與「手機版」（即使同一個響應式網址如 /Login 也能各自綁定橫圖與直圖）
@@ -328,8 +402,16 @@ chrome.commands.onCommand.addListener(async (command) => {
   }
 });
 
-// 接收網頁端點選區塊完成事件並同步寫入指定插槽之 storage
+// 接收網頁端點選區塊完成事件或側邊欄手動檢查更新請求
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'CHECK_GITHUB_UPDATE') {
+    (async () => {
+      const res = await checkGithubUpdate();
+      sendResponse(res);
+    })();
+    return true;
+  }
+
   if (message?.type !== 'ELEMENT_PICKED' && message?.type !== 'PICKER_CANCELLED') {
     return false;
   }

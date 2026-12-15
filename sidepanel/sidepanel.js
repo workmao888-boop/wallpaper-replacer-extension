@@ -12,6 +12,10 @@ const previewImg = document.getElementById('preview-img');
 const fileNameEl = document.getElementById('file-name');
 const imageMetaEl = document.getElementById('image-meta');
 const domainBadge = document.getElementById('domain-badge');
+const versionBtn = document.getElementById('version-btn');
+const updateBanner = document.getElementById('update-banner');
+const updateTitle = document.getElementById('update-title');
+const downloadUpdateBtn = document.getElementById('download-update-btn');
 
 const galleryWrap = document.getElementById('gallery-wrap');
 const galleryCountEl = document.getElementById('gallery-count');
@@ -58,6 +62,39 @@ let isAppliedOnCurrentTab = false;
 let totalDetectedCandidates = 0;
 let liveSliderRaf = 0;
 let isSavingGalleryLocally = false;
+let latestDownloadUrl =
+  'https://github.com/workmao888-boop/wallpaper-replacer-extension/archive/refs/heads/main.zip';
+
+function renderUpdateBanner(info) {
+  const localVer = chrome.runtime.getManifest().version;
+  versionBtn.textContent = `v${localVer}`;
+  if (info?.hasUpdate && info.remoteVersion && info.remoteVersion !== localVer) {
+    updateTitle.textContent = `發現新版本 v${info.remoteVersion}`;
+    if (info.downloadUrl) latestDownloadUrl = info.downloadUrl;
+    updateBanner.hidden = false;
+  } else {
+    updateBanner.hidden = true;
+  }
+}
+
+async function triggerUpdateCheck(manual = false) {
+  try {
+    if (manual) showStatus('正在檢查 GitHub 最新版本...');
+    const res = await chrome.runtime.sendMessage({ type: 'CHECK_GITHUB_UPDATE' });
+    renderUpdateBanner(res);
+    if (manual) {
+      if (!res?.ok) {
+        showStatus('目前無法連線檢查更新，請稍後再試', true);
+      } else if (res.hasUpdate) {
+        showStatus(`發現新版本 v${res.remoteVersion}！請雙擊資料夾內「點我一鍵更新」或點擊上方下載`);
+      } else {
+        showStatus(`目前已是最新版本（v${res.localVersion}）`);
+      }
+    }
+  } catch {
+    if (manual) showStatus('檢查更新失敗，請確認擴充功能已重新載入', true);
+  }
+}
 
 function createDefaultSlot(slotId, num) {
   return {
@@ -1107,6 +1144,14 @@ compareBtn.addEventListener('keyup', async (e) => {
   }
 });
 
+versionBtn.addEventListener('click', async () => {
+  await triggerUpdateCheck(true);
+});
+
+downloadUpdateBtn.addEventListener('click', async () => {
+  await chrome.tabs.create({ url: latestDownloadUrl, active: true });
+});
+
 copyShotBtn.addEventListener('click', async () => {
   await capturePreviewScreenshot('copy');
 });
@@ -1183,4 +1228,8 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
 
   renderGalleryAndPreview();
   await syncTabContext();
+
+  const { updateInfo } = await chrome.storage.local.get('updateInfo');
+  renderUpdateBanner(updateInfo);
+  await triggerUpdateCheck(false);
 })();

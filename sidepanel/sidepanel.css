@@ -128,6 +128,67 @@ body {
   white-space: nowrap;
 }
 
+.version-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text-sub);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.version-pill:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--primary) 12%, var(--surface));
+  border: 1.5px solid var(--primary);
+}
+
+.update-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.update-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--primary);
+}
+
+.update-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.update-hint {
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
+.btn-update {
+  padding: 6px 10px;
+  font-size: 11.5px;
+  background: var(--primary);
+  color: var(--primary-fg);
+}
+
 .domain-badge {
   font-size: 11px;
   padding: 2px 8px;
@@ -243,7 +304,8 @@ body {
 .sub-panel[hidden],
 .mode-desc[hidden],
 .status-bar[hidden],
-.cycle-btn[hidden] {
+.cycle-btn[hidden],
+.update-banner[hidden] {
   display: none !important;
 }
 
