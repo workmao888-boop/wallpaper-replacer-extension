@@ -2,7 +2,7 @@
 // multi-slot targets, Y-offset & dimming sliders, edge-color sampling, hold-to-compare, and 1-click screenshot.
 
 const MAX_GALLERY_ITEMS = 8;
-const MAX_SLOTS = 4;
+const MAX_SLOTS = 8;
 
 const dropZone = document.getElementById('drop-zone');
 const fileInput = document.getElementById('file-input');
@@ -843,8 +843,10 @@ function loadSlotIntoForm(slot) {
 
   if (slot.pickedSelector) {
     pickedInfo.textContent = `已鎖定：${slot.pickedLabel || slot.pickedSelector}`;
+    pickBtnText.textContent = '重新點選目標圖片／區塊';
   } else {
-    pickedInfo.textContent = '尚未指定區塊，點擊上方按鈕後移至網頁點選（滾輪可切換圖層）';
+    pickedInfo.textContent = '支援點選 Logo、遊戲圖卡、按鈕、小圖示或背景（滾輪可切換內／外圖層）';
+    pickBtnText.textContent = '點選網頁任意圖片／區塊';
   }
 
   setRadioValue('fitMode', slot.fit || 'cover');
@@ -1172,15 +1174,15 @@ async function startElementPicker() {
   const slot = getActiveSlot();
   try {
     await ensureContentScript(tab.id);
-    pickBtnText.textContent = '請在網頁點擊背景（滾輪可切換上/下層）';
+    pickBtnText.textContent = '請在網頁點擊目標（滾輪可切換內/外層）';
     await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
       func: (scope, sId) => globalThis.__WP_REPLACER_API__?.startPicker(scope, sId),
       args: [activeScopeKey, slot.slotId]
     });
-    showStatus(`正在為「${slot.title}」選取目標：移動滑鼠並點擊背景（滑動滾輪切換圖層）`);
+    showStatus(`正在為「${slot.title}」選取目標：可點擊 Logo、遊戲圖卡、按鈕、小圖或背景（滾輪換層）`);
   } catch (err) {
-    pickBtnText.textContent = '在網頁點選目標區塊';
+    pickBtnText.textContent = '點選網頁任意圖片／區塊';
     showStatus(`啟動點選模式失敗：${err.message || err}`, true);
   }
 }
@@ -1269,12 +1271,13 @@ addSlotBtn.addEventListener('click', async () => {
   const nextNum = slots.length + 1;
   const newSlot = createDefaultSlot(`slot-${Date.now().toString(36)}`, nextNum);
   newSlot.boundImageId = activeImageId;
+  newSlot.targetMode = 'picked';
   slots.push(newSlot);
   activeSlotId = newSlot.slotId;
   renderSlotBar();
   loadSlotIntoForm(newSlot);
   await saveCurrentScopeConfig();
-  showStatus(`已新增「${newSlot.title}」，請點選網頁上的第二個目標區塊並套用圖片`);
+  showStatus(`已新增「${newSlot.title}」，點擊「點選網頁任意圖片／區塊」即可替換 Logo、圖卡或按鈕`);
 });
 
 document.querySelectorAll('input[name="targetMode"]').forEach((radio) => {
@@ -1437,21 +1440,31 @@ downloadShotBtn.addEventListener('click', async () => {
 
 chrome.runtime.onMessage.addListener(async (message) => {
   if (message?.type === 'ELEMENT_PICKED') {
-    pickBtnText.textContent = '重新點選目標區塊';
+    pickBtnText.textContent = '重新點選目標圖片／區塊';
     const slot = slots.find((s) => s.slotId === message.slotId) || getActiveSlot();
     slot.targetMode = 'picked';
     slot.pickedSelector = message.selector || '';
     slot.pickedLabel = message.label || '';
-    if (slot.slotId === activeSlotId) {
-      setRadioValue('targetMode', 'picked');
-      updateModePanels();
-      pickedInfo.textContent = `已鎖定：${slot.pickedLabel || slot.pickedSelector}`;
+    if (message.recommendedFit) {
+      slot.fit = message.recommendedFit;
     }
+    if (typeof message.recommendedPosY === 'number') {
+      slot.posY = message.recommendedPosY;
+    }
+    activeSlotId = slot.slotId;
+    renderSlotBar();
+    loadSlotIntoForm(slot);
     await saveCurrentScopeConfig();
-    showStatus(`已為「${slot.title}」鎖定「${slot.pickedLabel || slot.pickedSelector}」`);
+
+    if (getActiveImage()?.dataUrl) {
+      await applyActiveSlotToTab(false);
+    } else {
+      showStatus(`已為「${slot.title}」鎖定「${slot.pickedLabel || slot.pickedSelector}」，拖入或選取圖片即可套用`);
+    }
   } else if (message?.type === 'PICKER_CANCELLED') {
-    pickBtnText.textContent = '在網頁點選目標區塊';
-    showStatus('已取消點選區塊');
+    const slot = getActiveSlot();
+    pickBtnText.textContent = slot.pickedSelector ? '重新點選目標圖片／區塊' : '點選網頁任意圖片／區塊';
+    showStatus('已取消點選');
   }
 });
 

@@ -1,8 +1,8 @@
-// Universal Web & Mobile Background Replacer Engine v5 (v2.0.0)
-// Supports multi-slot independent targets, Y-offset %, contain fill-color, dimming overlay,
-// instant hold-to-compare, right-click context menu replacement, toast feedback, and H5/Web smart detection.
+// Universal Web & Mobile Background & Element Replacer Engine v6 (v2.3.0)
+// Supports arbitrary-size manual element picking (logos, game cards, buttons, icons, SVG, small images, banners),
+// multi-slot independent targets, Y-offset %, contain fill-color, dimming overlay, hold-to-compare, and H5/Web smart BG detection.
 (() => {
-  const ENGINE_VERSION = 5;
+  const ENGINE_VERSION = 6;
   if (window.__WP_REPLACER_VERSION__ === ENGINE_VERSION && window.__WP_REPLACER_API__) {
     return;
   }
@@ -35,7 +35,9 @@
     'background-position',
     'background-repeat',
     'background-attachment',
-    'background-color'
+    'background-color',
+    'mask-image',
+    '-webkit-mask-image'
   ];
 
   // 每個插槽獨立管理自己的備份與規則，支援同頁多區塊同時替換互不干擾
@@ -285,6 +287,26 @@
     };
   }
 
+  function isSubViewportBox(el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    const r = el.getBoundingClientRect();
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    return r.width < vw * 0.75 || r.height < vh * 0.65;
+  }
+
+  function shouldClearButtonOrWidgetBgColor(el, opts) {
+    if (!el || opts.useFillColor || el === document.body || el === document.documentElement) {
+      return false;
+    }
+    const tag = el.tagName?.toUpperCase?.() || '';
+    if (tag === 'BUTTON' || el.getAttribute?.('role') === 'button' || tag.toLowerCase() === 'svg') {
+      return true;
+    }
+    const idAndClass = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
+    return isSubViewportBox(el) && UI_WIDGET_CLASS_EXCLUDE_RE.test(idAndClass);
+  }
+
   function applyInlineBgToSlot(slotState, el, imageUrl, opts) {
     if (!slotState.inlineBackups.has(el)) {
       const saved = {};
@@ -297,11 +319,12 @@
       slotState.inlineBackups.set(el, saved);
     }
 
+    const effectiveFixed = Boolean(opts.fixedAttachment) && !isSubViewportBox(el);
     const vals = buildBgPropertyValues(
       imageUrl,
       opts.fit,
       opts.position,
-      opts.fixedAttachment,
+      effectiveFixed,
       opts.dimPercent
     );
     el.style.setProperty('background-image', vals.bgImage, 'important');
@@ -309,26 +332,37 @@
     el.style.setProperty('background-position', vals.bgPos, 'important');
     el.style.setProperty('background-repeat', vals.bgRepeat, 'important');
     el.style.setProperty('background-attachment', vals.bgAttach, 'important');
+    el.style.setProperty('mask-image', 'none', 'important');
+    el.style.setProperty('-webkit-mask-image', 'none', 'important');
     if (opts.useFillColor && opts.fillColor) {
       el.style.setProperty('background-color', opts.fillColor, 'important');
+    } else if (shouldClearButtonOrWidgetBgColor(el, opts)) {
+      el.style.setProperty('background-color', 'transparent', 'important');
     }
   }
 
-  function hideDecorativeInSlot(slotState, el) {
+  function hideDecorativeInSlot(slotState, el, hideDisplay = false) {
     if (!el || slotState.hiddenBackups.has(el)) return;
     slotState.hiddenBackups.set(el, {
       opacityVal: el.style.getPropertyValue('opacity'),
       opacityPri: el.style.getPropertyPriority('opacity'),
       visVal: el.style.getPropertyValue('visibility'),
-      visPri: el.style.getPropertyPriority('visibility')
+      visPri: el.style.getPropertyPriority('visibility'),
+      displayVal: el.style.getPropertyValue('display'),
+      displayPri: el.style.getPropertyPriority('display')
     });
-    el.style.setProperty('opacity', '0', 'important');
-    el.style.setProperty('visibility', 'hidden', 'important');
+    if (hideDisplay) {
+      el.style.setProperty('display', 'none', 'important');
+    } else {
+      el.style.setProperty('opacity', '0', 'important');
+      el.style.setProperty('visibility', 'hidden', 'important');
+    }
   }
 
   function applyImgToSlot(slotState, img, imageUrl, opts) {
     getRememberedImgUrl(img);
     if (!slotState.imgBackups.has(img)) {
+      const rect = img.getBoundingClientRect();
       const pictureSources = [];
       if (img.parentElement?.tagName === 'PICTURE') {
         img.parentElement.querySelectorAll('source').forEach((srcEl) => {
@@ -340,10 +374,16 @@
         });
       }
       slotState.imgBackups.set(img, {
+        origRectWidth: rect.width,
+        origRectHeight: rect.height,
         hasSrc: img.hasAttribute('src'),
         src: img.getAttribute('src'),
         hasSrcset: img.hasAttribute('srcset'),
         srcset: img.getAttribute('srcset'),
+        widthVal: img.style.getPropertyValue('width'),
+        widthPri: img.style.getPropertyPriority('width'),
+        heightVal: img.style.getPropertyValue('height'),
+        heightPri: img.style.getPropertyPriority('height'),
         objectFit: img.style.getPropertyValue('object-fit'),
         objectFitPri: img.style.getPropertyPriority('object-fit'),
         objectPosition: img.style.getPropertyValue('object-position'),
@@ -357,6 +397,17 @@
     }
 
     const backup = slotState.imgBackups.get(img);
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    if (
+      backup.origRectWidth > 0 &&
+      backup.origRectHeight > 0 &&
+      (backup.origRectWidth < vw * 0.85 || backup.origRectHeight < vh * 0.75)
+    ) {
+      img.style.setProperty('width', `${Math.round(backup.origRectWidth * 100) / 100}px`, 'important');
+      img.style.setProperty('height', `${Math.round(backup.origRectHeight * 100) / 100}px`, 'important');
+    }
+
     backup.pictureSources.forEach(({ el }) => el.removeAttribute('srcset'));
     img.removeAttribute('srcset');
     if (img.getAttribute('src') !== imageUrl) {
@@ -390,8 +441,13 @@
 
   function applyMediaBackdropToSlot(slotState, mediaEl, imageUrl, opts) {
     const cs = getComputedStyle(mediaEl);
+    const rect = mediaEl.getBoundingClientRect();
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    const isFullMedia = rect.width >= vw * 0.8 && rect.height >= vh * 0.7;
     const zNum = parseInt(cs.zIndex, 10);
-    if (!Number.isNaN(zNum) && zNum > 10 && cs.pointerEvents === 'none') {
+
+    if (isFullMedia && !Number.isNaN(zNum) && zNum > 10 && cs.pointerEvents === 'none') {
       hideDecorativeInSlot(slotState, mediaEl);
       const fallbackRoot = findDeepestContentRoot();
       if (fallbackRoot) {
@@ -405,16 +461,43 @@
     mediaEl.insertAdjacentElement('afterend', backdrop);
     slotState.backdrops.add(backdrop);
 
-    const rect = mediaEl.getBoundingClientRect();
-    const pos = cs.position === 'static' ? 'fixed' : cs.position;
     const vals = buildBgPropertyValues(
       imageUrl,
       opts.fit,
       opts.position,
-      opts.fixedAttachment,
+      Boolean(opts.fixedAttachment) && isFullMedia,
       opts.dimPercent
     );
 
+    if (!isFullMedia) {
+      const disp = cs.display === 'inline' ? 'inline-block' : cs.display;
+      backdrop.style.cssText = [
+        `display: ${disp} !important`,
+        `position: ${cs.position} !important`,
+        cs.top !== 'auto' ? `top: ${cs.top} !important` : '',
+        cs.left !== 'auto' ? `left: ${cs.left} !important` : '',
+        cs.right !== 'auto' ? `right: ${cs.right} !important` : '',
+        cs.bottom !== 'auto' ? `bottom: ${cs.bottom} !important` : '',
+        `width: ${Math.max(rect.width, 14)}px !important`,
+        `height: ${Math.max(rect.height, 14)}px !important`,
+        `margin: ${cs.margin} !important`,
+        `border-radius: ${cs.borderRadius} !important`,
+        `z-index: ${cs.zIndex} !important`,
+        `background-image: ${vals.bgImage} !important`,
+        `background-size: ${vals.bgSize} !important`,
+        `background-position: ${vals.bgPos} !important`,
+        `background-repeat: ${vals.bgRepeat} !important`,
+        `background-attachment: scroll !important`,
+        opts.useFillColor && opts.fillColor ? `background-color: ${opts.fillColor} !important` : ''
+      ]
+        .filter(Boolean)
+        .join(';');
+
+      hideDecorativeInSlot(slotState, mediaEl, true);
+      return mediaEl;
+    }
+
+    const pos = cs.position === 'static' ? 'fixed' : cs.position;
     backdrop.style.cssText = [
       `position: ${pos} !important`,
       `top: ${pos === 'fixed' ? '0px' : cs.top !== 'auto' ? cs.top : `${rect.top}px`} !important`,
@@ -437,19 +520,28 @@
     return mediaEl;
   }
 
-  function buildHighSpecificityCssRule(uid, pseudo, imageUrl, opts) {
+  function buildHighSpecificityCssRule(uid, pseudo, imageUrl, opts, targetEl = null, isSvg = false) {
     const attrChain = `[data-wp-target-id="${uid}"][data-wp-target-id="${uid}"][data-wp-target-id="${uid}"][data-wp-target-id="${uid}"]`;
     const p = pseudo || '';
     const selectors = [`html body ${attrChain}${p}`, `html${attrChain}${p}`, `body${attrChain}${p}`].join(',\n');
+    const effectiveFixed = Boolean(opts.fixedAttachment) && !isSubViewportBox(targetEl);
     const vals = buildBgPropertyValues(
       imageUrl,
       opts.fit,
       opts.position,
-      opts.fixedAttachment,
+      effectiveFixed,
       opts.dimPercent
     );
-    const fillLine =
-      opts.useFillColor && opts.fillColor ? `background-color: ${opts.fillColor} !important;` : '';
+    let fillLine = '';
+    if (opts.useFillColor && opts.fillColor) {
+      fillLine = `background-color: ${opts.fillColor} !important;`;
+    } else if (!pseudo && shouldClearButtonOrWidgetBgColor(targetEl, opts)) {
+      fillLine = 'background-color: transparent !important;';
+    }
+
+    const svgHideChildrenRule = isSvg
+      ? `\nhtml body ${attrChain} > * {\n  opacity: 0 !important;\n  visibility: hidden !important;\n}`
+      : '';
 
     return `${selectors} {
   ${pseudo ? 'content: "" !important;' : ''}
@@ -458,8 +550,10 @@
   background-position: ${vals.bgPos} !important;
   background-repeat: ${vals.bgRepeat} !important;
   background-attachment: ${vals.bgAttach} !important;
+  mask-image: none !important;
+  -webkit-mask-image: none !important;
   ${fillLine}
-}`;
+}${svgHideChildrenRule}`;
   }
 
   // 僅還原特定插槽在 DOM 上的修改（保留還是清除該插槽紀錄由 deleteRecord 決定）
@@ -480,6 +574,8 @@
       else el.style.removeProperty('opacity');
       if (saved.visVal) el.style.setProperty('visibility', saved.visVal, saved.visPri);
       else el.style.removeProperty('visibility');
+      if (saved.displayVal) el.style.setProperty('display', saved.displayVal, saved.displayPri);
+      else el.style.removeProperty('display');
     }
     slotState.hiddenBackups.clear();
 
@@ -494,6 +590,12 @@
 
       if (backup.hasSrcset) img.setAttribute('srcset', backup.srcset ?? '');
       else img.removeAttribute('srcset');
+
+      if (backup.widthVal) img.style.setProperty('width', backup.widthVal, backup.widthPri);
+      else img.style.removeProperty('width');
+
+      if (backup.heightVal) img.style.setProperty('height', backup.heightVal, backup.heightPri);
+      else img.style.removeProperty('height');
 
       if (backup.objectFit) img.style.setProperty('object-fit', backup.objectFit, backup.objectFitPri);
       else img.style.removeProperty('object-fit');
@@ -1078,20 +1180,37 @@
     return matches;
   }
 
-  function resolveElementToTargetList(el) {
+  function getClassString(el) {
+    if (!el) return '';
+    if (typeof el.className === 'string') return el.className;
+    return el.getAttribute?.('class') || '';
+  }
+
+  function resolveElementToTargetList(el, isManualPick = false) {
     const targets = [];
     if (!el) return targets;
 
-    if (el.tagName === 'IMG') {
+    if (el instanceof SVGElement) {
+      const rootSvg = el.closest('svg') || el;
+      targets.push({ kind: 'svg', el: rootSvg, pseudo: null });
+      return targets;
+    }
+
+    const tag = el.tagName?.toUpperCase?.() || '';
+    if (tag === 'IMG' || (tag === 'INPUT' && /^image$/i.test(el.type || ''))) {
       targets.push({ kind: 'img', el, pseudo: null });
       return targets;
     }
-    if (el.tagName === 'PICTURE') {
+    if (tag === 'PICTURE') {
       const innerImg = el.querySelector('img');
       if (innerImg) targets.push({ kind: 'img', el: innerImg, pseudo: null });
       return targets;
     }
-    if (el.tagName === 'VIDEO' || el.tagName === 'CANVAS') {
+    if (tag === 'SVG') {
+      targets.push({ kind: 'svg', el, pseudo: null });
+      return targets;
+    }
+    if (tag === 'VIDEO' || tag === 'CANVAS') {
       targets.push({ kind: 'media', el, pseudo: null });
       return targets;
     }
@@ -1099,26 +1218,39 @@
     const selfBg = getRememberedBgUrl(el, null);
     const beforeBg = getRememberedBgUrl(el, '::before');
     const afterBg = getRememberedBgUrl(el, '::after');
+    const cs = getComputedStyle(el);
+    const hasMaskUrl = hasCssUrl(cs.maskImage) || hasCssUrl(cs.webkitMaskImage);
 
-    if (!hasCssUrl(selfBg) && hasCssUrl(beforeBg)) {
+    if (hasCssUrl(selfBg) || hasMaskUrl) {
+      targets.push({ kind: 'css', el, pseudo: null });
+      return targets;
+    }
+    if (hasCssUrl(beforeBg)) {
       targets.push({ kind: 'css', el, pseudo: '::before' });
       return targets;
     }
-    if (!hasCssUrl(selfBg) && hasCssUrl(afterBg)) {
+    if (hasCssUrl(afterBg)) {
       targets.push({ kind: 'css', el, pseudo: '::after' });
       return targets;
     }
 
-    if (!hasCssUrl(selfBg)) {
-      const parentRect = el.getBoundingClientRect();
-      const childImgs = el.querySelectorAll('img, video, canvas');
-      for (const media of childImgs) {
-        if (isExcludedUiWidget(media, media.getAttribute?.('src') || '')) continue;
-        const mr = media.getBoundingClientRect();
-        if (mr.width >= parentRect.width * 0.75 && mr.height >= Math.max(200, parentRect.height * 0.5)) {
-          targets.push({ kind: media.tagName === 'IMG' ? 'img' : 'media', el: media, pseudo: null });
-          return targets;
-        }
+    const parentRect = el.getBoundingClientRect();
+    const childMediaList = el.querySelectorAll?.('img, svg, video, canvas') || [];
+    for (const media of childMediaList) {
+      if (!isManualPick && isExcludedUiWidget(media, media.getAttribute?.('src') || '')) continue;
+      const mcs = getComputedStyle(media);
+      if (mcs.display === 'none' || mcs.visibility === 'hidden' || parseFloat(mcs.opacity) <= 0.01) {
+        continue;
+      }
+      const mr = media.getBoundingClientRect();
+      const minW = isManualPick ? parentRect.width * 0.58 : parentRect.width * 0.75;
+      const minH = isManualPick ? parentRect.height * 0.48 : Math.max(200, parentRect.height * 0.5);
+      if (mr.width >= Math.max(12, minW) && mr.height >= Math.max(12, minH)) {
+        const mTag = media.tagName?.toUpperCase?.() || '';
+        const kind =
+          mTag === 'IMG' ? 'img' : mTag === 'SVG' || media instanceof SVGElement ? 'svg' : 'media';
+        targets.push({ kind, el: media, pseudo: null });
+        return targets;
       }
     }
 
@@ -1133,11 +1265,11 @@
         el = document.querySelector(pickedSelector);
       } catch {}
     }
-    return resolveElementToTargetList(el);
+    return resolveElementToTargetList(el, true);
   }
 
   function describeElementShort(el, pseudo = null) {
-    if (!el || !el.tagName) return '背景區塊';
+    if (!el || !el.tagName) return '目標區塊';
     const tag = el.tagName.toLowerCase();
     const idStr = el.id ? `#${el.id}` : '';
     const cls = Array.from(el.classList || [])
@@ -1146,6 +1278,40 @@
       .map((c) => `.${c}`)
       .join('');
     return `${tag}${idStr}${cls}${pseudo || ''}`;
+  }
+
+  function inferSmartFitForTarget(el) {
+    if (!el || el === document.body || el === document.documentElement) {
+      return { recommendedFit: null, recommendedPosY: 0, isSubElement: false };
+    }
+    const resolved = resolveElementToTargetList(el, true)[0];
+    const targetEl = resolved?.el || el;
+    const isSub = isSubViewportBox(targetEl);
+    if (!isSub) {
+      return { recommendedFit: null, recommendedPosY: 0, isSubElement: false };
+    }
+
+    const cs = getComputedStyle(targetEl);
+    const tag = targetEl.tagName?.toUpperCase?.() || '';
+    const srcHint =
+      tag === 'IMG'
+        ? getRememberedImgUrl(targetEl)
+        : getRememberedBgUrl(targetEl, resolved?.pseudo || null);
+    const metaStr = `${el.id || ''} ${getClassString(el)} ${targetEl.id || ''} ${getClassString(targetEl)} ${targetEl.getAttribute?.('alt') || ''} ${extractUrlFilename(srcHint)}`;
+
+    const isLogoOrIcon =
+      tag === 'SVG' ||
+      targetEl instanceof SVGElement ||
+      cs.objectFit === 'contain' ||
+      cs.backgroundSize === 'contain' ||
+      /(^|[^a-z0-9])(logo|brand|icon|avatar|badge|qrcode|qr[-_]?code|vcode|captcha)([^a-z0-9]|$)/i.test(
+        metaStr
+      );
+
+    if (isLogoOrIcon) {
+      return { recommendedFit: 'contain', recommendedPosY: 50, isSubElement: true };
+    }
+    return { recommendedFit: null, recommendedPosY: 50, isSubElement: true };
   }
 
   async function applyWallpaper(config) {
@@ -1188,7 +1354,7 @@
       let usedCandidateIndex = 0;
 
       if (directElement) {
-        targets = resolveElementToTargetList(directElement);
+        targets = resolveElementToTargetList(directElement, true);
       } else if (targetMode === 'keyword' && keyword) {
         targets = await findKeywordTargets(keyword);
       } else if (targetMode === 'picked') {
@@ -1209,7 +1375,9 @@
           message:
             targetMode === 'keyword'
               ? `找不到網址包含「${keyword}」的背景或圖片`
-              : '未在此框架偵測到主背景區塊'
+              : targetMode === 'picked'
+                ? '找不到先前點選的目標元件，請重新點選一次'
+                : '未在此框架偵測到主背景區塊'
         };
       }
 
@@ -1237,13 +1405,19 @@
               applyImgToSlot(slotState, item.el, bestUrl, styleOpts);
             } else if (item.kind === 'media') {
               applyMediaBackdropToSlot(slotState, item.el, bestUrl, styleOpts);
+            } else if (item.kind === 'svg') {
+              const uid = ensureTargetUid(item.el);
+              applyInlineBgToSlot(slotState, item.el, bestUrl, styleOpts);
+              slotState.cssRules.push(
+                buildHighSpecificityCssRule(uid, null, bestUrl, styleOpts, item.el, true)
+              );
             } else {
               const uid = ensureTargetUid(item.el);
               if (!item.pseudo) {
                 applyInlineBgToSlot(slotState, item.el, bestUrl, styleOpts);
               }
               slotState.cssRules.push(
-                buildHighSpecificityCssRule(uid, item.pseudo, bestUrl, styleOpts)
+                buildHighSpecificityCssRule(uid, item.pseudo, bestUrl, styleOpts, item.el, false)
               );
             }
           }
@@ -1276,22 +1450,30 @@
     }
   }
 
-  // 右鍵選單「替換此區塊背景」與快捷鍵「切換下一張候選圖」
+  // 右鍵選單「替換此圖片／區塊」與快捷鍵「切換下一張候選圖」
   async function replaceRightClickedElement(dataUrl) {
     const layers = collectLayersAtPoint(lastRightClick.x, lastRightClick.y);
-    const chosen = layers[0] || lastRightClick.target || document.body;
+    let chosen = layers[0] || lastRightClick.target || document.body;
+    if (chosen instanceof SVGElement) {
+      chosen = chosen.closest('svg') || chosen;
+    }
+    const uid = ensureTargetUid(chosen);
+    const slotId = `slot-ctx-${uid}`;
+    chosen.dataset.wpPickedSlot = slotId;
     const selector = buildUniqueSelector(chosen);
+    const { recommendedFit, recommendedPosY } = inferSmartFitForTarget(chosen);
+
     const res = await applyWallpaper({
-      slotId: 'slot-context',
+      slotId,
       dataUrl,
       targetMode: 'picked',
       pickedSelector: selector,
       directElement: chosen,
-      fit: 'cover',
-      position: 'center 0%'
+      fit: recommendedFit || 'cover',
+      position: `center ${recommendedPosY}%`
     });
     if (res.ok) {
-      showToast(`已替換右鍵區塊背景：${res.targetLabel}`);
+      showToast(`已替換：${res.targetLabel}`);
     } else {
       showToast(res.message || '替換失敗', true);
     }
@@ -1364,20 +1546,31 @@
     });
   }
 
-  // --- 穿透式點選區塊工具 ---
+  // --- 自由點選任意元件與圖層切換工具（支援任意小圖、Logo、遊戲圖卡、按鈕、SVG 與大背景） ---
 
   function buildUniqueSelector(el) {
     if (!el || el.nodeType !== 1) return 'body';
-    if (el.id) return `#${CSS.escape(el.id)}`;
     if (el === document.body) return 'body';
+    if (el.id) {
+      const idSel = `#${CSS.escape(el.id)}`;
+      try {
+        if (document.querySelectorAll(idSel).length === 1) return idSel;
+      } catch {}
+    }
 
     const parts = [];
     let cur = el;
-    while (cur && cur.nodeType === 1 && cur !== document.documentElement && parts.length < 5) {
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && cur !== document.documentElement && depth < 14) {
       let part = cur.tagName.toLowerCase();
       if (cur.id) {
-        parts.unshift(`#${CSS.escape(cur.id)}`);
-        break;
+        const idSel = `#${CSS.escape(cur.id)}`;
+        try {
+          if (document.querySelectorAll(idSel).length === 1) {
+            parts.unshift(idSel);
+            break;
+          }
+        } catch {}
       }
       const clsList = Array.from(cur.classList || [])
         .filter((c) => c && !c.startsWith('wp-'))
@@ -1386,82 +1579,230 @@
         part += clsList.map((c) => `.${CSS.escape(c)}`).join('');
       }
       const parent = cur.parentElement;
-      if (parent) {
-        const sameTag = Array.from(parent.children).filter((s) => s.tagName === cur.tagName);
-        if (sameTag.length > 1) {
-          const idx = Array.from(parent.children).indexOf(cur) + 1;
+      if (parent && parent.children.length > 1) {
+        const idx = Array.from(parent.children).indexOf(cur) + 1;
+        if (idx > 0) {
           part += `:nth-child(${idx})`;
         }
       }
       parts.unshift(part);
+
+      if (parts.length >= 2) {
+        const candidateSel = parts.join(' > ');
+        try {
+          if (document.querySelectorAll(candidateSel).length === 1) {
+            return candidateSel;
+          }
+        } catch {}
+      }
+
       cur = parent;
+      depth++;
     }
     return parts.join(' > ') || 'body';
   }
 
-  function hasRealImageOrMediaBackground(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const tag = el.tagName;
-    if (tag === 'IMG') {
-      if (el.naturalWidth > 0 && el.naturalWidth < 150 && el.naturalHeight < 150) return false;
-      return !isExcludedUiWidget(el, getRememberedImgUrl(el));
+  const NON_VISUAL_PICKER_TAGS = new Set([
+    'HEAD',
+    'SCRIPT',
+    'STYLE',
+    'META',
+    'LINK',
+    'NOSCRIPT',
+    'BR',
+    'HR',
+    'TITLE',
+    'TEMPLATE',
+    'SOURCE',
+    'TRACK'
+  ]);
+
+  const PICKER_BOX_HINT_RE =
+    /(logo|brand|card|game|item|tile|slot|banner|poster|promo|hero|cover|btn|button|badge|avatar|icon|ball|dice|qrcode|captcha|vcode)/i;
+
+  function collectPaintOrderMap(clientX, clientY) {
+    const rankMap = new Map();
+    let rank = 0;
+    const visitRoot = (root) => {
+      if (!root?.elementsFromPoint) return;
+      let hitList = [];
+      try {
+        hitList = root.elementsFromPoint(clientX, clientY) || [];
+      } catch {}
+      for (const rawNode of hitList) {
+        const node = rawNode instanceof SVGElement ? rawNode.closest('svg') || rawNode : rawNode;
+        if (node && !rankMap.has(node)) {
+          rankMap.set(node, rank++);
+        }
+        if (rawNode?.shadowRoot) {
+          visitRoot(rawNode.shadowRoot);
+        }
+      }
+    };
+    visitRoot(document);
+    return rankMap;
+  }
+
+  function classifyPickerCandidate(node, rect, paintRank) {
+    const tag = node.tagName?.toUpperCase?.() || '';
+    if (NON_VISUAL_PICKER_TAGS.has(tag)) return null;
+
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return null;
+    if (tag === 'INPUT' && !/^(image|button|submit|reset)$/i.test(node.type || '')) {
+      const inputBg = getRememberedBgUrl(node, null) || getComputedStyle(node).backgroundImage;
+      if (!hasCssUrl(inputBg)) return null;
     }
-    if (tag === 'VIDEO' || tag === 'CANVAS') return !isExcludedUiWidget(el);
-    for (const p of [null, '::before', '::after']) {
-      const bg = getRememberedBgUrl(el, p) || getComputedStyle(el, p).backgroundImage;
-      if (hasCssUrl(bg) && !isExcludedUiWidget(el, bg)) return true;
+
+    const cs = getComputedStyle(node);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.01) {
+      return null;
     }
-    return false;
+
+    const selfBg = getRememberedBgUrl(node, null) || cs.backgroundImage;
+    const beforeBg = getRememberedBgUrl(node, '::before');
+    const afterBg = getRememberedBgUrl(node, '::after');
+    const hasMask = hasCssUrl(cs.maskImage) || hasCssUrl(cs.webkitMaskImage);
+
+    const isMediaGraphic =
+      tag === 'IMG' ||
+      tag === 'PICTURE' ||
+      tag === 'SVG' ||
+      node instanceof SVGElement ||
+      tag === 'VIDEO' ||
+      tag === 'CANVAS' ||
+      (tag === 'INPUT' && /^image$/i.test(node.type || ''));
+
+    const hasCssGraphic =
+      hasCssUrl(selfBg) || hasCssUrl(beforeBg) || hasCssUrl(afterBg) || hasMask;
+
+    const isDirectGraphic = isMediaGraphic || hasCssGraphic;
+
+    const clsAndId = `${node.id || ''} ${getClassString(node)}`;
+    const isInteractiveBtn =
+      tag === 'BUTTON' ||
+      node.getAttribute?.('role') === 'button' ||
+      (tag === 'INPUT' && /^(button|submit|reset)$/i.test(node.type || ''));
+
+    const hasGradientPaint =
+      hasCssGradient(selfBg) || hasCssGradient(beforeBg) || hasCssGradient(afterBg);
+    const hasSolidBg =
+      node !== document.documentElement && !isTransparentColor(cs.backgroundColor);
+    const hasVisibleBorder =
+      (parseFloat(cs.borderTopWidth) >= 1 && !isTransparentColor(cs.borderTopColor)) ||
+      (parseFloat(cs.borderBottomWidth) >= 1 && !isTransparentColor(cs.borderBottomColor));
+    const hasShadow = Boolean(cs.boxShadow && cs.boxShadow !== 'none');
+    const hasSemanticClass =
+      STRONG_BG_HINT_RE.test(clsAndId) || PICKER_BOX_HINT_RE.test(clsAndId);
+
+    let wrapsDominantMedia = false;
+    if (!isDirectGraphic && node.children?.length <= 6) {
+      const innerMedia = node.querySelector?.('img, svg, video, canvas');
+      if (innerMedia) {
+        const mr = innerMedia.getBoundingClientRect();
+        if (mr.width >= rect.width * 0.58 && mr.height >= rect.height * 0.48) {
+          wrapsDominantMedia = true;
+        }
+      }
+    }
+
+    const isStyledUiBox =
+      !isDirectGraphic &&
+      (isInteractiveBtn ||
+        hasGradientPaint ||
+        hasSolidBg ||
+        hasVisibleBorder ||
+        hasShadow ||
+        wrapsDominantMedia ||
+        (hasSemanticClass && rect.width >= 20 && rect.height >= 16));
+
+    if (!isDirectGraphic && !isStyledUiBox) {
+      return null;
+    }
+
+    return {
+      node,
+      w: rect.width,
+      h: rect.height,
+      area: rect.width * rect.height,
+      isDirectGraphic,
+      isMediaGraphic,
+      paintRank
+    };
   }
 
   function collectLayersAtPoint(clientX, clientY) {
-    const realBgLayers = [];
-    const containerLayers = [];
+    const paintRankMap = collectPaintOrderMap(clientX, clientY);
+    const candidates = [];
+    const seen = new Set();
 
-    const allNodes = document.querySelectorAll('*');
-    for (let i = 0; i < allNodes.length; i++) {
-      const node = allNodes[i];
+    const considerNode = (rawNode) => {
+      if (!rawNode || rawNode.nodeType !== 1) return;
+      const node = rawNode instanceof SVGElement ? rawNode.closest('svg') || rawNode : rawNode;
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+
       if (
         node.id === OVERLAY_ID ||
         node.id === BANNER_ID ||
         node.id === STYLE_TAG_ID ||
         node.id === TOAST_ID ||
-        node === document.documentElement ||
-        node.tagName === 'HEAD' ||
-        node.tagName === 'SCRIPT' ||
-        node.tagName === 'STYLE' ||
-        isExcludedUiWidget(node)
+        node.dataset?.wpMediaBackdrop === 'true' ||
+        node === document.documentElement
       ) {
-        continue;
-      }
-
-      const cs = getComputedStyle(node);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.01) {
-        continue;
+        return;
       }
 
       const r = node.getBoundingClientRect();
-      if (r.width < 160 || r.height < 120) continue;
-      if (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom) continue;
-
-      const cls = `${node.id || ''} ${typeof node.className === 'string' ? node.className : ''}`;
-      if (hasRealImageOrMediaBackground(node) || STRONG_BG_HINT_RE.test(cls)) {
-        const area = r.width * r.height;
-        const priority = area + (STRONG_BG_HINT_RE.test(cls) ? 400000 : 0);
-        realBgLayers.push({ node, priority });
-      } else if (r.width >= 240 && r.height >= 160) {
-        containerLayers.push({ node, area: r.width * r.height });
+      if (r.width < 12 || r.height < 12) return;
+      if (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom) {
+        return;
       }
+
+      const paintRank = paintRankMap.has(node) ? paintRankMap.get(node) : 9999;
+      const item = classifyPickerCandidate(node, r, paintRank);
+      if (item) {
+        candidates.push(item);
+      }
+    };
+
+    for (const hitNode of paintRankMap.keys()) {
+      considerNode(hitNode);
     }
 
-    realBgLayers.sort((a, b) => b.priority - a.priority);
-    containerLayers.sort((a, b) => b.area - a.area);
+    const walkDom = (root) => {
+      const list = root.querySelectorAll ? root.querySelectorAll('*') : [];
+      for (let i = 0; i < list.length; i++) {
+        const el = list[i];
+        considerNode(el);
+        if (el.shadowRoot) {
+          walkDom(el.shadowRoot);
+        }
+      }
+    };
+    walkDom(document);
 
-    const ordered = [
-      ...realBgLayers.map((x) => x.node),
-      ...containerLayers.slice(0, 5).map((x) => x.node)
-    ];
+    candidates.sort((a, b) => {
+      const sameW = Math.abs(a.w - b.w) <= Math.max(20, Math.min(a.w, b.w) * 0.2);
+      const sameH = Math.abs(a.h - b.h) <= Math.max(20, Math.min(a.h, b.h) * 0.2);
+      if (sameW && sameH) {
+        if (a.isDirectGraphic !== b.isDirectGraphic) {
+          return a.isDirectGraphic ? -1 : 1;
+        }
+        if (a.isMediaGraphic !== b.isMediaGraphic) {
+          return a.isMediaGraphic ? -1 : 1;
+        }
+        if (a.node.contains(b.node)) return 1;
+        if (b.node.contains(a.node)) return -1;
+        return a.paintRank - b.paintRank;
+      }
+      return a.area - b.area;
+    });
 
+    const ordered = candidates.map((c) => c.node);
+    const fallbackRoot = findDeepestContentRoot() || document.body;
+    if (fallbackRoot && !ordered.includes(fallbackRoot)) {
+      ordered.push(fallbackRoot);
+    }
     if (!ordered.length && document.body) {
       ordered.push(document.body);
     }
@@ -1493,8 +1834,9 @@
       'z-index: 2147483646 !important',
       'border: 2.5px solid #2563eb !important',
       'background: rgba(37, 99, 235, 0.16) !important',
+      'box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.75) !important',
       'border-radius: 4px !important',
-      'transition: all 0.05s ease-out !important',
+      'transition: all 0.04s ease-out !important',
       'display: none !important'
     ].join(';');
 
@@ -1515,7 +1857,7 @@
       'pointer-events: none !important',
       'white-space: nowrap !important'
     ].join(';');
-    banner.textContent = '移動滑鼠自動抓底圖，滾輪可切換上／下圖層（按 Esc 取消）';
+    banner.textContent = '移動滑鼠可點選任意圖片、Logo、遊戲圖卡、按鈕或背景（滾輪切換內／外層 · Esc 取消）';
 
     document.documentElement.appendChild(overlay);
     if (window === window.top) {
@@ -1535,11 +1877,11 @@
       overlay.style.setProperty('display', 'block', 'important');
       overlay.style.setProperty('top', `${r.top}px`, 'important');
       overlay.style.setProperty('left', `${r.left}px`, 'important');
-      overlay.style.setProperty('width', `${r.width}px`, 'important');
-      overlay.style.setProperty('height', `${r.height}px`, 'important');
+      overlay.style.setProperty('width', `${Math.max(r.width, 14)}px`, 'important');
+      overlay.style.setProperty('height', `${Math.max(r.height, 14)}px`, 'important');
 
       const layerTag = currentLayers.length > 1 ? `[圖層 ${safeIdx + 1}/${currentLayers.length}] ` : '';
-      banner.textContent = `${layerTag}${describeElementWithSize(candidate)}（點擊鎖定 · 滾輪換層 · Esc 取消）`;
+      banner.textContent = `${layerTag}${describeElementWithSize(candidate)}（點擊直接套用 · 滾輪換內外層 · Esc 取消）`;
     };
 
     const onMouseMove = (e) => {
@@ -1573,7 +1915,10 @@
     const onClick = (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const target = hoveredCandidate || collectLayersAtPoint(e.clientX, e.clientY)[0] || document.body;
+      let target = hoveredCandidate || collectLayersAtPoint(e.clientX, e.clientY)[0] || document.body;
+      if (target instanceof SVGElement) {
+        target = target.closest('svg') || target;
+      }
 
       document.querySelectorAll(`[data-wp-picked-slot="${CSS.escape(slotId)}"]`).forEach((node) => {
         delete node.dataset.wpPickedSlot;
@@ -1584,6 +1929,7 @@
       const label = describeElementWithSize(target);
       const detectedUrl =
         target.tagName === 'IMG' ? getRememberedImgUrl(target) : getRememberedBgUrl(target, null);
+      const { recommendedFit, recommendedPosY, isSubElement } = inferSmartFitForTarget(target);
 
       cleanup();
       chrome.runtime.sendMessage({
@@ -1593,7 +1939,10 @@
         slotId,
         selector,
         label,
-        detectedUrl
+        detectedUrl,
+        recommendedFit,
+        recommendedPosY,
+        isSubElement
       });
     };
 

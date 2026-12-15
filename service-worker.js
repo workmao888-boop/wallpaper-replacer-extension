@@ -78,8 +78,8 @@ async function setupContextMenus() {
     await chrome.contextMenus.removeAll();
     chrome.contextMenus.create({
       id: MENU_REPLACE_HERE,
-      title: '以目前選取的新圖替換此區塊背景',
-      contexts: ['page', 'frame', 'image', 'video']
+      title: '以目前選取的新圖替換此圖片／區塊',
+      contexts: ['page', 'frame', 'image', 'video', 'link']
     });
     chrome.contextMenus.create({
       id: MENU_COLLECT_IMAGE,
