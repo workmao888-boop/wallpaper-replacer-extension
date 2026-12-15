@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 ZIP_URL="https://github.com/workmao888-boop/wallpaper-replacer-extension/archive/refs/heads/main.zip"
+AUTO_RELOAD_URL="https://github.com/workmao888-boop/wallpaper-replacer-extension?wp_updated=1"
 OLD_VER="未知"
 if [ -f "manifest.json" ]; then
   OLD_VER=$(/usr/bin/sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' manifest.json | /usr/bin/head -n 1)
@@ -48,7 +49,12 @@ echo ""
 echo "更新完成！版本：v${OLD_VER} -> v${NEW_VER}"
 echo "（您原本儲存在 Chrome 內的候選圖片與網站設定皆完整保留）"
 echo ""
-echo "最後一步：請切回 Google Chrome 的 chrome://extensions 頁面，"
-echo "點一下「網頁背景一鍵替換工具」右下角的「重新載入（旋轉箭頭）」即可生效！"
+echo "正在自動開啟 Google Chrome 跳轉至擴充功能頁面並自動重載套用..."
+
+if ! /usr/bin/open -a "Google Chrome" "$AUTO_RELOAD_URL" 2>/dev/null; then
+  /usr/bin/open "$AUTO_RELOAD_URL" 2>/dev/null || true
+fi
+
+echo "（若您是由 v2.1.0 以前舊版首次升級，請在 Chrome 的 chrome://extensions 點一下重新載入即可）"
 echo "=================================================="
 read -r -p "按 Enter 鍵關閉此視窗..." _

@@ -98,11 +98,17 @@ async function setupContextMenus() {
 
 initPanelBehavior();
 
-chrome.runtime.onInstalled.addListener(async () => {
+chrome.runtime.onInstalled.addListener(async (details) => {
   await initPanelBehavior();
   await setupContextMenus();
   await setupUpdateAlarm();
   await checkGithubUpdate();
+
+  if (details?.reason === 'update') {
+    await chrome.action.setBadgeText({ text: 'OK' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#16a34a' });
+    await chrome.alarms.create('wp-clear-ok-badge', { delayInMinutes: 0.5 });
+  }
 });
 
 chrome.runtime.onStartup.addListener(async () => {
@@ -113,6 +119,11 @@ chrome.runtime.onStartup.addListener(async () => {
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm?.name === UPDATE_ALARM_NAME) {
     await checkGithubUpdate();
+  } else if (alarm?.name === 'wp-clear-ok-badge') {
+    const { updateInfo } = await chrome.storage.local.get('updateInfo');
+    if (!updateInfo?.hasUpdate) {
+      await chrome.action.setBadgeText({ text: '' });
+    }
   }
 });
 
@@ -239,8 +250,30 @@ async function applyAllSlotsForScope(tabId, scopeKey) {
   }
 }
 
-// 分頁重新整理完成後，自動依該網域／路徑（區分 Web 與手機版）套用各自綁定的多插槽背景
+// 分頁載入監聽：
+// 1. 若為一鍵更新腳本喚醒的 ?wp_updated=1 訊號頁，自動導向本擴充功能專屬管理頁並自動執行重載升級！
+// 2. 一般目標網頁重新整理完成後，自動依該網域／視窗模式套用已綁定的多插槽背景
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if ( tab?.url && tab.url.includes('wallpaper-replacer-extension') && tab.url.includes('wp_updated=1')) {
+    const { lastAutoReloadAt = 0 } = await chrome.storage.local.get('lastAutoReloadAt');
+    if (Date.now() - lastAutoReloadAt < 10000) return;
+
+    await chrome.storage.local.set({ lastAutoReloadAt: Date.now() });
+    await chrome.action.setBadgeText({ text: '' });
+
+    const extDetailUrl = `chrome://extensions/?id=${chrome.runtime.id}`;
+    try {
+      await chrome.tabs.update(tabId, { url: extDetailUrl, active: true });
+    } catch {
+      try {
+        await chrome.tabs.create({ url: extDetailUrl, active: true });
+      } catch {}
+    }
+
+    chrome.runtime.reload();
+    return;
+  }
+
   if (changeInfo.status !== 'complete') return;
   const scopeKey = await resolveTabScopeKey(tab);
   if (!scopeKey) return;
@@ -408,6 +441,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const res = await checkGithubUpdate();
       sendResponse(res);
+    })();
+    return true;
+  }
+
+  if (message?.type === 'OPEN_EXT_AND_RELOAD') {
+    (async () => {
+      const extDetailUrl = `chrome://extensions/?id=${chrome.runtime.id}`;
+      try {
+        await chrome.tabs.create({ url: extDetailUrl, active: true });
+      } catch {}
+      sendResponse({ ok: true });
+      chrome.runtime.reload();
     })();
     return true;
   }

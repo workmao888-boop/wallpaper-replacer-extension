@@ -15,7 +15,9 @@ const domainBadge = document.getElementById('domain-badge');
 const versionBtn = document.getElementById('version-btn');
 const updateBanner = document.getElementById('update-banner');
 const updateTitle = document.getElementById('update-title');
+const updateHint = document.getElementById('update-hint');
 const downloadUpdateBtn = document.getElementById('download-update-btn');
+const reloadExtBtn = document.getElementById('reload-ext-btn');
 
 const galleryWrap = document.getElementById('gallery-wrap');
 const galleryCountEl = document.getElementById('gallery-count');
@@ -77,16 +79,36 @@ function renderUpdateBanner(info) {
   }
 }
 
+// 檢查本機硬碟上的 manifest.json 是否已經被一鍵更新腳本覆蓋為新版本
+async function checkDiskManifestReady() {
+  try {
+    const loadedVer = chrome.runtime.getManifest().version;
+    const resp = await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' });
+    if (!resp.ok) return false;
+    const diskManifest = await resp.json();
+    if (diskManifest?.version && diskManifest.version !== loadedVer) {
+      updateTitle.textContent = `新版 v${diskManifest.version} 檔案已就緒`;
+      updateHint.textContent = '點擊右側「立即重載」即可套用新版並跳轉確認';
+      downloadUpdateBtn.hidden = true;
+      updateBanner.hidden = false;
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 async function triggerUpdateCheck(manual = false) {
+  if (await checkDiskManifestReady()) return;
   try {
     if (manual) showStatus('正在檢查 GitHub 最新版本...');
     const res = await chrome.runtime.sendMessage({ type: 'CHECK_GITHUB_UPDATE' });
+    downloadUpdateBtn.hidden = false;
     renderUpdateBanner(res);
     if (manual) {
       if (!res?.ok) {
         showStatus('目前無法連線檢查更新，請稍後再試', true);
       } else if (res.hasUpdate) {
-        showStatus(`發現新版本 v${res.remoteVersion}！請雙擊資料夾內「點我一鍵更新」或點擊上方下載`);
+        showStatus(`發現新版本 v${res.remoteVersion}！雙擊資料夾內「點我一鍵更新」即可自動重載升級`);
       } else {
         showStatus(`目前已是最新版本（v${res.localVersion}）`);
       }
@@ -1150,6 +1172,14 @@ versionBtn.addEventListener('click', async () => {
 
 downloadUpdateBtn.addEventListener('click', async () => {
   await chrome.tabs.create({ url: latestDownloadUrl, active: true });
+});
+
+reloadExtBtn.addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ type: 'OPEN_EXT_AND_RELOAD' });
+});
+
+window.addEventListener('focus', async () => {
+  await checkDiskManifestReady();
 });
 
 copyShotBtn.addEventListener('click', async () => {

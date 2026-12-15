@@ -28,8 +28,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
      Write-Host ''; ^
      Write-Host ('更新完成！版本：v' + $oldVer + ' -> v' + $newVer) -ForegroundColor Green; ^
      Write-Host '（您原本儲存在 Chrome 內的候選圖片與網站設定皆完整保留）'; ^
-     Write-Host ''; ^
-     Write-Host '最後一步：請在 Chrome 的 chrome://extensions 點一下本擴充功能的「重新載入（旋轉箭頭）」即可生效！' -ForegroundColor Yellow; ^
+     Write-Host '正在自動開啟 Google Chrome 跳轉至擴充功能管理頁並自動重載套用...' -ForegroundColor Cyan; ^
+     $reloadUrl = 'https://github.com/workmao888-boop/wallpaper-replacer-extension?wp_updated=1'; ^
+     try { Start-Process 'chrome.exe' $reloadUrl } catch { Start-Process $reloadUrl }; ^
    } finally { ^
      if (Test-Path $tmpZip) { Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue }; ^
      if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }; ^
