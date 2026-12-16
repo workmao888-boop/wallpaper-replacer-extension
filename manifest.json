@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "網頁背景一鍵替換工具",
-  "version": "2.3.1",
+  "version": "2.3.2",
   "description": "支援全版背景與任意元件（Logo、遊戲圖卡、按鈕、小圖示）一鍵點選替換、多圖比稿、剪貼簿貼上、按住對比原圖與自動更新的跨網域視覺驗收工具。",
   "permissions": [
     "sidePanel",
@@ -28,7 +28,7 @@
       "js": [
         "content/replacer.js"
       ],
-      "run_at": "document_idle",
+      "run_at": "document_start",
       "all_frames": true
     }
   ],

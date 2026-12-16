@@ -383,6 +383,7 @@ function createDefaultSlot(slotId, num) {
     candidateIndex: 0,
     keyword: '',
     pickedSelector: '',
+    pickedPseudo: null,
     pickedLabel: '',
     fit: 'cover',
     posY: 0,
@@ -946,6 +947,7 @@ async function saveCurrentScopeConfig() {
     candidateIndex: slot.candidateIndex || 0,
     keyword: slot.keyword,
     pickedSelector: slot.pickedSelector,
+    pickedPseudo: slot.pickedPseudo || null,
     pickedLabel: slot.pickedLabel,
     fit: slot.fit,
     posY: slot.posY,
@@ -976,6 +978,7 @@ async function syncTabContext() {
   }
 
   autoApplyToggle.disabled = false;
+  ensureContentScript(tab.id).catch(() => {});
   activeScopeKey = await resolveTabScopeKey(tab);
   domainBadge.textContent = activeScopeKey;
 
@@ -995,6 +998,7 @@ async function syncTabContext() {
     def.candidateIndex = Number.isInteger(site.candidateIndex) ? site.candidateIndex : 0;
     def.keyword = site.keyword || '';
     def.pickedSelector = site.pickedSelector || '';
+    def.pickedPseudo = site.pickedPseudo || null;
     def.pickedLabel = site.pickedLabel || '';
     def.fit = site.fit || globalFitSettings.fit || 'cover';
     def.posY = site.posY ?? 0;
@@ -1053,6 +1057,7 @@ async function applyActiveSlotToTab(isLiveAdjustment = false, overrideCandidateI
       candidateIndex: slot.candidateIndex || 0,
       keyword: slot.keyword,
       pickedSelector: slot.pickedSelector,
+      pickedPseudo: slot.pickedPseudo || null,
       fit: slot.fit,
       position: `center ${slot.posY}%`,
       useFillColor: slot.useFillColor,
@@ -1451,6 +1456,7 @@ chrome.runtime.onMessage.addListener(async (message) => {
     const slot = slots.find((s) => s.slotId === message.slotId) || getActiveSlot();
     slot.targetMode = 'picked';
     slot.pickedSelector = message.selector || '';
+    slot.pickedPseudo = message.pickedPseudo || null;
     slot.pickedLabel = message.label || '';
     if (message.recommendedFit) {
       slot.fit = message.recommendedFit;
@@ -1468,6 +1474,17 @@ chrome.runtime.onMessage.addListener(async (message) => {
     } else {
       showStatus(`已為「${slot.title}」鎖定「${slot.pickedLabel || slot.pickedSelector}」，拖入或選取圖片即可套用`);
     }
+  } else if (message?.type === 'CONTEXT_SLOT_SYNCED') {
+    await syncTabContext();
+    if (message.slotId && slots.some((s) => s.slotId === message.slotId)) {
+      activeSlotId = message.slotId;
+      renderSlotBar();
+      loadSlotIntoForm(getActiveSlot());
+    }
+    isAppliedOnCurrentTab = true;
+    compareBtn.disabled = false;
+    const cur = getActiveSlot();
+    showStatus(`[${cur.title}] 已透過右鍵替換：${cur.pickedLabel || cur.pickedSelector}`);
   } else if (message?.type === 'PICKER_CANCELLED') {
     const slot = getActiveSlot();
     pickBtnText.textContent = slot.pickedSelector ? '重新點選目標圖片／區塊' : '點選網頁任意圖片／區塊';

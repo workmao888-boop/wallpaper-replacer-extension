@@ -101,8 +101,8 @@ async function setupContextMenus() {
     await chrome.contextMenus.removeAll();
     chrome.contextMenus.create({
       id: MENU_REPLACE_HERE,
-      title: '以目前選取的新圖替換此圖片／區塊',
-      contexts: ['page', 'frame', 'image', 'video', 'link']
+      title: '以目前選取的新圖替換此特定區塊／圖片',
+      contexts: ['page', 'frame', 'image', 'video', 'link', 'selection']
     });
     chrome.contextMenus.create({
       id: MENU_COLLECT_IMAGE,
@@ -112,11 +112,24 @@ async function setupContextMenus() {
     chrome.contextMenus.create({
       id: MENU_RESTORE_ALL,
       title: '還原此頁所有原始背景',
-      contexts: ['page', 'frame', 'image']
+      contexts: ['page', 'frame', 'image', 'link', 'selection']
     });
   } catch (err) {
     console.error('建立右鍵選單失敗:', err);
   }
+}
+
+async function injectReplacerIntoAllOpenTabs() {
+  try {
+    const openTabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
+    for (const t of openTabs) {
+      if (t?.id) {
+        try {
+          await ensureReplacerInjected(t.id);
+        } catch {}
+      }
+    }
+  } catch {}
 }
 
 initPanelBehavior();
@@ -124,9 +137,9 @@ setupUpdateAlarm();
 
 chrome.runtime.onInstalled.addListener(async (details) => {
   await initPanelBehavior();
-setupUpdateAlarm();
   await setupContextMenus();
   await setupUpdateAlarm();
+  await injectReplacerIntoAllOpenTabs();
   await checkGithubUpdate();
 
   if (details?.reason === 'update') {
@@ -138,6 +151,7 @@ setupUpdateAlarm();
 
 chrome.runtime.onStartup.addListener(async () => {
   await setupUpdateAlarm();
+  await injectReplacerIntoAllOpenTabs();
   await checkGithubUpdate();
 });
 
@@ -258,6 +272,7 @@ async function applyAllSlotsForScope(tabId, scopeKey) {
       candidateIndex: Number.isInteger(slot.candidateIndex) ? slot.candidateIndex : 0,
       keyword: slot.keyword || '',
       pickedSelector: slot.pickedSelector || '',
+      pickedPseudo: slot.pickedPseudo || null,
       fit: slot.fit || 'cover',
       position: `center ${slot.posY ?? 0}%`,
       useFillColor: Boolean(slot.useFillColor),
@@ -386,12 +401,82 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         return;
       }
 
-      const targetFrameOption = typeof info.frameId === 'number' ? { tabId: tab.id, frameIds: [info.frameId] } : { tabId: tab.id };
-      await chrome.scripting.executeScript({
+      const targetFrameOption =
+        typeof info.frameId === 'number' ? { tabId: tab.id, frameIds: [info.frameId] } : { tabId: tab.id };
+      const menuInfo = {
+        srcUrl: info.srcUrl || '',
+        linkUrl: info.linkUrl || '',
+        mediaType: info.mediaType || ''
+      };
+      const execRes = await chrome.scripting.executeScript({
         target: targetFrameOption,
-        func: (dataUrl) => globalThis.__WP_REPLACER_API__?.replaceRightClickedElement(dataUrl),
-        args: [imgObj.dataUrl]
+        func: (dataUrl, mInfo) => globalThis.__WP_REPLACER_API__?.replaceRightClickedElement(dataUrl, mInfo),
+        args: [imgObj.dataUrl, menuInfo]
       });
+
+      const rep = execRes?.[0]?.result;
+      if (rep?.ok && rep.slotId) {
+        const scopeKey = await resolveTabScopeKey(tab);
+        if (scopeKey) {
+          const { domainConfigs = {} } = await chrome.storage.local.get('domainConfigs');
+          const site = domainConfigs[scopeKey] || {};
+          const slots =
+            Array.isArray(site.slots) && site.slots.length > 0
+              ? [...site.slots]
+              : [{ slotId: 'slot-1', targetMode: 'auto', fit: 'cover', posY: 0 }];
+
+          const existingIdx = slots.findIndex((s) => s.slotId === rep.slotId);
+          const syncedSlot = {
+            slotId: rep.slotId,
+            boundImageId: imgObj.id || activeImageId,
+            targetMode: 'picked',
+            candidateIndex: 0,
+            keyword: '',
+            pickedSelector: rep.pickedSelector || '',
+            pickedPseudo: rep.pickedPseudo || null,
+            pickedLabel: rep.pickedLabel || '',
+            fit: rep.fit || 'cover',
+            posY: rep.posY ?? 50,
+            useFillColor: false,
+            fillColor: imgObj.edgeColor || '#141821',
+            dimPercent: 0,
+            fixedAttachment: false
+          };
+
+          if (existingIdx >= 0) {
+            slots[existingIdx] = { ...slots[existingIdx], ...syncedSlot };
+          } else if (slots.length < 8) {
+            slots.push(syncedSlot);
+          } else {
+            slots[slots.length - 1] = syncedSlot;
+          }
+
+          slots.forEach((s, i) => {
+            s.title = `區塊 ${i + 1}`;
+          });
+
+          domainConfigs[scopeKey] = {
+            ...site,
+            boundImageId: syncedSlot.boundImageId,
+            targetMode: 'picked',
+            pickedSelector: syncedSlot.pickedSelector,
+            pickedPseudo: syncedSlot.pickedPseudo,
+            pickedLabel: syncedSlot.pickedLabel,
+            fit: syncedSlot.fit,
+            posY: syncedSlot.posY,
+            slots
+          };
+          await chrome.storage.local.set({ domainConfigs });
+
+          try {
+            await chrome.runtime.sendMessage({
+              type: 'CONTEXT_SLOT_SYNCED',
+              scopeKey,
+              slotId: rep.slotId
+            });
+          } catch {}
+        }
+      }
     }
   } catch (err) {
     console.error('右鍵選單操作失敗:', err);
@@ -509,12 +594,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (targetSlot) {
             targetSlot.targetMode = 'picked';
             targetSlot.pickedSelector = message.selector || '';
+            targetSlot.pickedPseudo = message.pickedPseudo || null;
             targetSlot.pickedLabel = message.label || '';
           } else {
             slots.push({
               slotId,
               targetMode: 'picked',
               pickedSelector: message.selector || '',
+              pickedPseudo: message.pickedPseudo || null,
               pickedLabel: message.label || ''
             });
           }
@@ -524,6 +611,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             slots,
             targetMode: 'picked',
             pickedSelector: message.selector || '',
+            pickedPseudo: message.pickedPseudo || null,
             pickedLabel: message.label || ''
           };
           await chrome.storage.local.set({ domainConfigs });
