@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>網頁背景一鍵替換</title>
+  <title>網頁背景與元件一鍵替換</title>
   <link rel="stylesheet" href="sidepanel.css">
 </head>
 <body>
@@ -16,13 +16,13 @@
         <path d="m21 15-4.5-4.5a2 2 0 0 0-2.8 0L6 18"></path>
       </svg>
       <h1 class="title">背景替換工具</h1>
-      <button id="version-btn" type="button" class="version-pill" title="點擊檢查是否有新版本">v2.2.0</button>
+      <button id="version-btn" type="button" class="version-pill" title="點擊檢查是否有新版本">v3.0.0</button>
     </div>
     <span id="domain-badge" class="domain-badge" title="目前分頁獨立記憶範圍">未連線網頁</span>
   </header>
 
   <main class="container">
-    <!-- 新版自動提醒橫幅（面板內直接一鍵寫入更新並自動重載，免執行外部腳本） -->
+    <!-- 新版自動提醒橫幅（面板內直接一鍵寫入更新並自動重載） -->
     <div id="update-banner" class="update-banner" hidden>
       <div class="update-info">
         <div class="update-title-row">
@@ -39,15 +39,16 @@
         <button id="auto-update-btn" type="button" class="btn btn-update">一鍵自動更新</button>
       </div>
     </div>
-    <!-- 1. 多圖候選素材區：支援多檔拖放、Cmd+V 貼上與線上網址 -->
+
+    <!-- 1. 多圖候選素材區：支援多檔拖放、Cmd+V 貼上、線上網址與拖入 .json 方案檔 -->
     <section class="card">
       <div class="section-head">
-        <span class="section-label">1. 背景圖片素材</span>
-        <span id="image-meta" class="meta-text">可拖入多圖或按 Cmd+V 貼上</span>
+        <span class="section-label">1. 圖片素材</span>
+        <span id="image-meta" class="meta-text">拖入多圖、Cmd+V 貼上或拖入方案檔</span>
       </div>
 
-      <div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-label="拖入背景圖片、按 Cmd+V 貼上或點擊選擇檔案">
-        <input id="file-input" type="file" accept="image/*" multiple hidden>
+      <div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-label="拖入圖片或方案檔、按 Cmd+V 貼上或點擊選檔">
+        <input id="file-input" type="file" accept="image/*,.json,application/json" multiple hidden>
 
         <div id="empty-state" class="empty-state">
           <svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -56,12 +57,12 @@
             <line x1="12" y1="3" x2="12" y2="15"></line>
           </svg>
           <p class="drop-title">拖入多張圖片、點擊選檔或 Cmd+V 貼上</p>
-          <p class="drop-hint">支援 WebP、PNG、JPG、AVIF、SVG（無容量上限）</p>
+          <p class="drop-hint">支援 WebP、PNG、JPG、AVIF、SVG 及 .json 方案檔（最多 24 張）</p>
         </div>
 
         <div id="preview-state" class="preview-state" hidden>
           <div class="preview-canvas">
-            <img id="preview-img" alt="目前選取背景預覽">
+            <img id="preview-img" alt="目前選取圖片預覽">
           </div>
           <div class="preview-footer">
             <span id="file-name" class="file-name"></span>
@@ -70,12 +71,12 @@
         </div>
       </div>
 
-      <!-- 多張候選縮圖比稿列 -->
+      <!-- 多張候選縮圖比稿列（IndexedDB 高速載入，上限 24 張） -->
       <div id="gallery-wrap" class="gallery-wrap" hidden>
         <div class="gallery-head">
-          <span class="sub-label">候選圖庫（點擊縮圖即時切換比稿）</span>
+          <span class="sub-label">候選圖庫（點擊縮圖即時切換）</span>
           <div class="gallery-actions">
-            <span id="gallery-count" class="meta-text">0/8</span>
+            <span id="gallery-count" class="meta-text">0/24</span>
             <button id="clear-gallery-btn" type="button" class="clear-link-btn">清空</button>
           </div>
         </div>
@@ -96,14 +97,19 @@
       </div>
     </section>
 
-    <!-- 2. 多區塊插槽與目標定位模式 -->
+    <!-- 2. 多區塊插槽、方案分享與目標定位模式 -->
     <section class="card">
       <div class="section-head">
         <span class="section-label">2. 替換區塊與定位</span>
-        <button id="add-slot-btn" type="button" class="link-btn">+ 新增區塊</button>
+        <div class="head-tools">
+          <input id="preset-file-input" type="file" accept=".json,application/json" hidden>
+          <button id="import-preset-btn" type="button" class="chip-btn" title="載入同事分享的整頁換圖方案檔">匯入方案</button>
+          <button id="export-preset-btn" type="button" class="chip-btn" title="將此頁所有區塊與圖片打包分享">匯出方案</button>
+          <button id="add-slot-btn" type="button" class="link-btn">+ 新增區塊</button>
+        </div>
       </div>
 
-      <!-- 多區塊插槽頁籤列（可於同頁分別替換大底圖 + 局部 Banner） -->
+      <!-- 多區塊插槽頁籤列（支援眼睛單獨顯示／隱藏、移過高亮網頁位置、雙擊改名） -->
       <div id="slot-bar" class="slot-bar" role="tablist" aria-label="頁面多區塊插槽"></div>
 
       <div class="segmented" role="radiogroup" aria-label="替換目標定位方式">
@@ -122,7 +128,7 @@
       </div>
 
       <p id="mode-auto-desc" class="mode-desc">
-        自動排除 Logo 與小元件，精準鎖定全版主背景（若要換 Logo／圖卡／按鈕請切換至「點選區塊」或直接按右鍵）。
+        自動排除 Logo 與小元件，鎖定全版主背景；若要換 Logo、圖卡或按鈕請切換至「點選區塊」或直接於網頁按右鍵。
       </p>
 
       <div id="mode-picked-panel" class="sub-panel" hidden>
@@ -136,7 +142,23 @@
           </svg>
           <span id="pick-btn-text">點選網頁任意圖片／區塊</span>
         </button>
+
         <div id="picked-info" class="picked-info">支援點選 Logo、遊戲圖卡、按鈕、小圖示或背景（滾輪可切換內／外圖層）</div>
+
+        <!-- 目標區塊原尺寸提示與一鍵擷取原圖工具列 -->
+        <div id="target-meta-bar" class="target-meta-bar" hidden>
+          <span id="target-size-text" class="target-size-text">區塊尺寸：--</span>
+          <div class="target-meta-actions">
+            <button id="copy-size-btn" type="button" class="chip-btn">複製尺寸</button>
+            <button id="extract-orig-btn" type="button" class="chip-btn" title="擷取此區塊原始圖片至候選圖庫並下載">擷取原圖</button>
+          </div>
+        </div>
+
+        <!-- 同組相似元件批次替換開關 -->
+        <label id="similar-batch-row" class="checkbox-row batch-highlight-row" hidden>
+          <input id="match-similar-toggle" type="checkbox">
+          <span id="match-similar-label">同步替換同組相似區塊</span>
+        </label>
       </div>
 
       <div id="mode-keyword-panel" class="sub-panel" hidden>
@@ -152,15 +174,16 @@
       </div>
     </section>
 
-    <!-- 3. 縮放、0~100% 垂直偏移、留白補底色與壓暗遮罩 -->
+    <!-- 3. 縮放、雙軸偏移、倍率、隱藏原文字、留白補底色與遮罩 -->
     <section class="card">
       <div class="section-head">
-        <span class="section-label">3. 比例、補底色與遮罩微調</span>
+        <span class="section-label">3. 比例、雙軸位置與遮罩</span>
+        <button id="reset-transform-btn" type="button" class="clear-link-btn" title="重設位置與縮放倍率">重設微調</button>
       </div>
 
       <div class="control-row">
         <span class="control-title">縮放</span>
-        <div class="segmented compact" role="radiogroup" aria-label="背景縮放模式">
+        <div class="segmented compact" role="radiogroup" aria-label="圖片縮放模式">
           <label class="seg-item">
             <input type="radio" name="fitMode" value="cover" checked>
             <span>填滿裁切</span>
@@ -178,7 +201,7 @@
 
       <div class="control-row">
         <span class="control-title">對齊</span>
-        <div class="segmented compact" role="radiogroup" aria-label="背景對齊快速預設">
+        <div class="segmented compact" role="radiogroup" aria-label="垂直對齊快速預設">
           <label class="seg-item">
             <input type="radio" name="posMode" value="0" checked>
             <span>靠上</span>
@@ -194,20 +217,38 @@
         </div>
       </div>
 
-      <div class="slider-row">
-        <div class="slider-head">
-          <label for="pos-y-slider" class="sub-label">垂直位置微調</label>
-          <span id="pos-y-val" class="val-badge">0%</span>
+      <div class="dual-slider-grid">
+        <div class="slider-row">
+          <div class="slider-head">
+            <label for="pos-x-slider" class="sub-label">水平位置 (X)</label>
+            <span id="pos-x-val" class="val-badge">50%</span>
+          </div>
+          <input id="pos-x-slider" class="range-input" type="range" min="0" max="100" step="1" value="50">
         </div>
-        <input id="pos-y-slider" class="range-input" type="range" min="0" max="100" step="1" value="0">
-      </div>
 
-      <div class="slider-row">
-        <div class="slider-head">
-          <label for="dim-slider" class="sub-label">背景壓暗遮罩（凸顯前景文字）</label>
-          <span id="dim-val" class="val-badge">0%</span>
+        <div class="slider-row">
+          <div class="slider-head">
+            <label for="pos-y-slider" class="sub-label">垂直位置 (Y)</label>
+            <span id="pos-y-val" class="val-badge">0%</span>
+          </div>
+          <input id="pos-y-slider" class="range-input" type="range" min="0" max="100" step="1" value="0">
         </div>
-        <input id="dim-slider" class="range-input" type="range" min="0" max="80" step="1" value="0">
+
+        <div class="slider-row">
+          <div class="slider-head">
+            <label for="scale-slider" class="sub-label">縮放倍率</label>
+            <span id="scale-val" class="val-badge">100%</span>
+          </div>
+          <input id="scale-slider" class="range-input" type="range" min="50" max="200" step="1" value="100">
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-head">
+            <label for="dim-slider" class="sub-label">背景壓暗</label>
+            <span id="dim-val" class="val-badge">0%</span>
+          </div>
+          <input id="dim-slider" class="range-input" type="range" min="0" max="80" step="1" value="0">
+        </div>
       </div>
 
       <div class="fill-color-row">
@@ -217,29 +258,37 @@
         </label>
         <div class="color-tools">
           <input id="fill-color-picker" class="color-picker" type="color" value="#141821" aria-label="選擇留白補底顏色">
-          <button id="sample-edge-btn" type="button" class="chip-btn">吸取圖片邊緣色</button>
+          <button id="sample-edge-btn" type="button" class="chip-btn">吸取邊緣色</button>
         </div>
       </div>
 
       <div class="toggles">
         <label class="checkbox-row">
+          <input id="hide-text-toggle" type="checkbox">
+          <span>隱藏此區塊內原有文字與圖示</span>
+        </label>
+        <label class="checkbox-row">
           <input id="fixed-bg-toggle" type="checkbox">
-          <span>長網頁捲動時固定背景位置</span>
+          <span>長網頁捲動時固定大背景位置</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="path-scope-toggle" type="checkbox">
+          <span>僅套用於此子頁面路徑（不跨頁共用）</span>
         </label>
         <label class="checkbox-row">
           <input id="auto-apply-toggle" type="checkbox">
-          <span>在此頁面重整後自動維持專屬圖片與設定</span>
+          <span>在此頁面重整後自動維持替換設定</span>
         </label>
       </div>
     </section>
 
-    <!-- 4. 主操作列 + 對比原圖與截圖匯出工具列 -->
+    <!-- 4. 主操作列 + 對比原圖／分割線對比 + 並排驗收截圖匯出 -->
     <div class="actions">
       <button id="apply-btn" type="button" class="btn btn-primary" disabled>
         <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
           <polyline points="20 6 9 17 4 12"></polyline>
         </svg>
-        <span>一鍵替換背景</span>
+        <span>一鍵套用替換</span>
       </button>
       <button id="restore-btn" type="button" class="btn btn-secondary">
         <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -251,12 +300,31 @@
     </div>
 
     <div class="tool-actions">
-      <button id="compare-btn" type="button" class="btn btn-tool" disabled title="快捷鍵 Alt+Shift+B">
+      <button id="compare-btn" type="button" class="btn btn-tool" disabled title="按住瞬切檢視原圖（Alt+Shift+B）">
         <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
           <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"></path>
           <circle cx="12" cy="12" r="3"></circle>
         </svg>
         <span>按住對比原圖</span>
+      </button>
+      <button id="split-compare-btn" type="button" class="btn btn-tool" disabled title="於網頁開啟可左右拖拉的分割對比線">
+        <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+          <line x1="12" y1="2" x2="12" y2="22"></line>
+          <polyline points="9 10 7 12 9 14"></polyline>
+          <polyline points="15 10 17 12 15 14"></polyline>
+        </svg>
+        <span>分割線對比</span>
+      </button>
+    </div>
+
+    <div class="tool-actions">
+      <button id="side-by-side-btn" type="button" class="btn btn-tool" disabled title="自動合成改版前／後左右並排高清 PNG 並複製">
+        <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="2" y="4" width="9" height="16" rx="1.5"></rect>
+          <rect x="13" y="4" width="9" height="16" rx="1.5"></rect>
+        </svg>
+        <span>並排驗收圖</span>
       </button>
       <button id="copy-shot-btn" type="button" class="btn btn-tool">
         <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -281,6 +349,7 @@
     </div>
   </main>
 
+  <script src="../shared/image-db.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>

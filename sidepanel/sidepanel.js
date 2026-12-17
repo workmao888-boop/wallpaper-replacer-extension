@@ -1,7 +1,8 @@
-// Side Panel Controller v2.0.0 — Multi-image gallery, paste/URL load, per-route image binding,
-// multi-slot targets, Y-offset & dimming sliders, edge-color sampling, hold-to-compare, and 1-click screenshot.
+// Side Panel Controller v3.0.0 — IndexedDB 24-image gallery, 2D X/Y offset & 50-200% zoom scale,
+// hide inner text, multi-slot eye toggles & webpage hover highlight, batch similar-element replacement,
+// original asset extractor, interactive split-slider compare, Before/After side-by-side PNG export, and JSON presets.
 
-const MAX_GALLERY_ITEMS = 8;
+const MAX_GALLERY_ITEMS = globalThis.WPImageDB?.MAX_GALLERY_ITEMS || 24;
 const MAX_SLOTS = 8;
 
 const dropZone = document.getElementById('drop-zone');
@@ -25,6 +26,9 @@ const galleryStrip = document.getElementById('gallery-strip');
 const urlInput = document.getElementById('url-input');
 const urlLoadBtn = document.getElementById('url-load-btn');
 
+const presetFileInput = document.getElementById('preset-file-input');
+const importPresetBtn = document.getElementById('import-preset-btn');
+const exportPresetBtn = document.getElementById('export-preset-btn');
 const addSlotBtn = document.getElementById('add-slot-btn');
 const slotBar = document.getElementById('slot-bar');
 const modeAutoDesc = document.getElementById('mode-auto-desc');
@@ -33,33 +37,52 @@ const modeKeywordPanel = document.getElementById('mode-keyword-panel');
 const pickElementBtn = document.getElementById('pick-element-btn');
 const pickBtnText = document.getElementById('pick-btn-text');
 const pickedInfo = document.getElementById('picked-info');
+const targetMetaBar = document.getElementById('target-meta-bar');
+const targetSizeText = document.getElementById('target-size-text');
+const copySizeBtn = document.getElementById('copy-size-btn');
+const extractOrigBtn = document.getElementById('extract-orig-btn');
+const similarBatchRow = document.getElementById('similar-batch-row');
+const matchSimilarToggle = document.getElementById('match-similar-toggle');
+const matchSimilarLabel = document.getElementById('match-similar-label');
 const keywordInput = document.getElementById('keyword-input');
 
+const resetTransformBtn = document.getElementById('reset-transform-btn');
+const posXSlider = document.getElementById('pos-x-slider');
+const posXVal = document.getElementById('pos-x-val');
 const posYSlider = document.getElementById('pos-y-slider');
 const posYVal = document.getElementById('pos-y-val');
+const scaleSlider = document.getElementById('scale-slider');
+const scaleVal = document.getElementById('scale-val');
 const dimSlider = document.getElementById('dim-slider');
 const dimVal = document.getElementById('dim-val');
 const useFillColorToggle = document.getElementById('use-fill-color');
 const fillColorPicker = document.getElementById('fill-color-picker');
 const sampleEdgeBtn = document.getElementById('sample-edge-btn');
 
+const hideTextToggle = document.getElementById('hide-text-toggle');
 const fixedBgToggle = document.getElementById('fixed-bg-toggle');
+const pathScopeToggle = document.getElementById('path-scope-toggle');
 const autoApplyToggle = document.getElementById('auto-apply-toggle');
+
 const applyBtn = document.getElementById('apply-btn');
 const restoreBtn = document.getElementById('restore-btn');
 const compareBtn = document.getElementById('compare-btn');
+const splitCompareBtn = document.getElementById('split-compare-btn');
+const sideBySideBtn = document.getElementById('side-by-side-btn');
 const copyShotBtn = document.getElementById('copy-shot-btn');
 const downloadShotBtn = document.getElementById('download-shot-btn');
 const statusBar = document.getElementById('status-bar');
 const statusText = document.getElementById('status-text');
 const cycleLayerBtn = document.getElementById('cycle-layer-btn');
 
-let imageGallery = [];
+let galleryIndex = [];
 let activeImageId = '';
 let activeScopeKey = '';
+let activeHostname = '';
 let slots = [createDefaultSlot('slot-1', 1)];
 let activeSlotId = 'slot-1';
 let isAppliedOnCurrentTab = false;
+let isSplitActive = false;
 let totalDetectedCandidates = 0;
 let liveSliderRaf = 0;
 let isSavingGalleryLocally = false;
@@ -217,7 +240,6 @@ async function extractGithubZipBuffer(arrayBuffer) {
 }
 
 async function writeExtractedFilesToDirectory(rootDirHandle, files) {
-  // 將 manifest.json 排在最後一個寫入，確保所有檔案皆完整更新後才切換版本號
   const ordered = [
     ...files.filter((f) => f.relPath !== 'manifest.json'),
     ...files.filter((f) => f.relPath === 'manifest.json')
@@ -246,7 +268,6 @@ async function performInBrowserOneClickUpdate() {
     return;
   }
 
-  // 1. 於使用者點擊手勢當下立即取得資料夾寫入授權（優先重用已記憶的資料夾 Handle）
   let targetDir = null;
   try {
     const saved = await getSavedExtDirHandle();
@@ -286,7 +307,6 @@ async function performInBrowserOneClickUpdate() {
     return;
   }
 
-  // 2. 直接在 Chrome 內下載最新 ZIP 並解壓寫入資料夾，完成後自動跳轉管理頁並重載生效
   autoUpdateBtn.disabled = true;
   autoUpdateBtn.textContent = '更新中...';
   try {
@@ -374,19 +394,33 @@ async function triggerUpdateCheck(manual = false) {
   }
 }
 
+// --- Slot & Scope Data Helpers ---
+
 function createDefaultSlot(slotId, num) {
   return {
     slotId,
-    title: `區塊 ${num}`,
+    title: num === 1 ? '1. 主背景' : `${num}. 區塊`,
+    shortTitle: num === 1 ? '主背景' : '區塊',
+    customTitle: '',
+    enabled: true,
     boundImageId: '',
     targetMode: num === 1 ? 'auto' : 'picked',
     candidateIndex: 0,
     keyword: '',
     pickedSelector: '',
     pickedPseudo: null,
+    similarSelector: '',
+    similarCount: 1,
+    matchSimilar: false,
+    boxWidth: 0,
+    boxHeight: 0,
+    detectedUrl: '',
     pickedLabel: '',
     fit: 'cover',
-    posY: 0,
+    posX: 50,
+    posY: num === 1 ? 0 : 50,
+    scalePercent: 100,
+    hideInnerText: false,
     useFillColor: false,
     fillColor: '#141821',
     dimPercent: 0,
@@ -394,12 +428,23 @@ function createDefaultSlot(slotId, num) {
   };
 }
 
+function formatSlotDisplayTitle(slot, idx) {
+  if (slot.customTitle) return slot.customTitle;
+  const num = idx + 1;
+  if (slot.targetMode === 'auto') return `${num}. 主背景`;
+  if (slot.targetMode === 'keyword') {
+    return slot.keyword ? `${num}. ${slot.keyword.slice(0, 8)}` : `${num}. 關鍵字`;
+  }
+  const base = slot.shortTitle || '區塊';
+  return `${num}. ${base}`;
+}
+
 function getActiveSlot() {
   return slots.find((s) => s.slotId === activeSlotId) || slots[0];
 }
 
-function getActiveImage() {
-  return imageGallery.find((img) => img.id === activeImageId) || imageGallery[0] || null;
+function getActiveImageMeta() {
+  return galleryIndex.find((img) => img.id === activeImageId) || galleryIndex[0] || null;
 }
 
 async function resolveTabScopeKey(tab) {
@@ -410,11 +455,30 @@ async function resolveTabScopeKey(tab) {
   try {
     const u = new URL(urlStr);
     const p = u.pathname.toLowerCase();
-    if (p === '/m' || p.startsWith('/m/') || p === '/mobile' || p.startsWith('/mobile/') || p === '/h5' || p.startsWith('/h5/')) {
-      return `${u.hostname} (手機版)`;
+    const { pathScopedHosts = {} } = await chrome.storage.local.get('pathScopedHosts');
+    const usePathScope = Boolean(pathScopedHosts[u.hostname]);
+    const cleanPath = u.pathname.replace(/\/+$/, '') || '/';
+    const baseScope = usePathScope ? `${u.hostname}${cleanPath}` : u.hostname;
+
+    if (
+      p === '/m' ||
+      p.startsWith('/m/') ||
+      p === '/mobile' ||
+      p.startsWith('/mobile/') ||
+      p === '/h5' ||
+      p.startsWith('/h5/')
+    ) {
+      return `${baseScope} (手機版)`;
     }
-    if (p === '/c' || p.startsWith('/c/') || p === '/pc' || p.startsWith('/pc/') || p === '/web' || p.startsWith('/web/')) {
-      return `${u.hostname} (Web版)`;
+    if (
+      p === '/c' ||
+      p.startsWith('/c/') ||
+      p === '/pc' ||
+      p.startsWith('/pc/') ||
+      p === '/web' ||
+      p.startsWith('/web/')
+    ) {
+      return `${baseScope} (Web版)`;
     }
     if (tab?.id) {
       try {
@@ -425,10 +489,10 @@ async function resolveTabScopeKey(tab) {
             Boolean(navigator.userAgentData?.mobile) ||
             /Mobile|Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
         });
-        return `${u.hostname} (${isMobile ? '手機版' : 'Web版'})`;
+        return `${baseScope} (${isMobile ? '手機版' : 'Web版'})`;
       } catch {}
     }
-    return u.hostname;
+    return baseScope;
   } catch {
     return '';
   }
@@ -448,6 +512,17 @@ function getRadioValue(name, fallback) {
 function setRadioValue(name, value) {
   const target = document.querySelector(`input[name="${name}"][value="${CSS.escape(String(value))}"]`);
   if (target) target.checked = true;
+}
+
+function setComparisonToolsEnabled(enabled) {
+  isAppliedOnCurrentTab = Boolean(enabled);
+  compareBtn.disabled = !enabled;
+  splitCompareBtn.disabled = !enabled;
+  sideBySideBtn.disabled = !enabled;
+  if (!enabled) {
+    isSplitActive = false;
+    splitCompareBtn.classList.remove('is-active');
+  }
 }
 
 function showStatus(message, isError = false, layerSwitchInfo = null) {
@@ -502,92 +577,48 @@ async function ensureContentScript(tabId) {
   });
 }
 
-// --- Image Analysis & Edge Color Sampling ---
-
 function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('讀取圖片檔案失敗'));
+    reader.onerror = () => reject(new Error('讀取檔案失敗'));
     reader.readAsDataURL(file);
   });
 }
 
-function analyzeImageAndEdgeColor(dataUrl) {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      let edgeColor = '#141821';
-      try {
-        const canvas = document.createElement('canvas');
-        const size = 24;
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, size, size);
-        const data = ctx.getImageData(0, 0, size, size).data;
+// --- IndexedDB Gallery Rendering & CRUD ---
 
-        let rSum = 0;
-        let gSum = 0;
-        let bSum = 0;
-        let count = 0;
-        for (let y = 0; y < size; y++) {
-          for (let x = 0; x < size; x++) {
-            if (x > 1 && x < size - 2 && y > 1 && y < size - 2) continue;
-            const idx = (y * size + x) * 4;
-            if (data[idx + 3] < 32) continue;
-            rSum += data[idx];
-            gSum += data[idx + 1];
-            bSum += data[idx + 2];
-            count++;
-          }
-        }
-        if (count > 0) {
-          const toHex = (n) => Math.round(n / count).toString(16).padStart(2, '0');
-          edgeColor = `#${toHex(rSum)}${toHex(gSum)}${toHex(bSum)}`;
-        }
-      } catch {}
-
-      resolve({
-        width: img.naturalWidth,
-        height: img.naturalHeight,
-        edgeColor
-      });
-    };
-    img.onerror = () => resolve({ width: 0, height: 0, edgeColor: '#141821' });
-    img.src = dataUrl;
-  });
-}
-
-function renderGalleryAndPreview() {
-  const activeImg = getActiveImage();
-  if (!activeImg) {
+async function renderGalleryAndPreview() {
+  const activeMeta = getActiveImageMeta();
+  if (!activeMeta) {
     emptyState.hidden = false;
     previewState.hidden = true;
     galleryWrap.hidden = true;
     applyBtn.disabled = true;
-    imageMetaEl.textContent = '可拖入多圖或按 Cmd+V 貼上';
+    imageMetaEl.textContent = '拖入多圖、Cmd+V 貼上或拖入方案檔';
     return;
   }
 
-  activeImageId = activeImg.id;
-  previewImg.src = activeImg.dataUrl;
-  fileNameEl.textContent = activeImg.name || '未命名圖片';
+  activeImageId = activeMeta.id;
+  const fullDataUrl = await globalThis.WPImageDB.getFullImageDataUrl(activeMeta.id);
+  previewImg.src = fullDataUrl || activeMeta.thumbDataUrl || '';
+  fileNameEl.textContent = activeMeta.name || '未命名圖片';
 
-  const orient = activeImg.width >= activeImg.height ? 'Web 橫式' : '手機直式';
-  const dimText = activeImg.width && activeImg.height ? `${orient} ${activeImg.width}×${activeImg.height}` : '';
-  const sizeText = activeImg.size ? formatBytes(activeImg.size) : '';
+  const orient = activeMeta.width >= activeMeta.height ? 'Web 橫式' : '手機直式';
+  const dimText =
+    activeMeta.width && activeMeta.height ? `${orient} ${activeMeta.width}×${activeMeta.height}` : '';
+  const sizeText = activeMeta.size ? formatBytes(activeMeta.size) : '';
   imageMetaEl.textContent = [dimText, sizeText].filter(Boolean).join(' · ') || '已載入圖片';
 
   emptyState.hidden = true;
   previewState.hidden = false;
   applyBtn.disabled = false;
 
-  galleryCountEl.textContent = `${imageGallery.length}/${MAX_GALLERY_ITEMS}`;
+  galleryCountEl.textContent = `${galleryIndex.length}/${MAX_GALLERY_ITEMS}`;
   galleryWrap.hidden = false;
   galleryStrip.textContent = '';
 
-  for (const item of imageGallery) {
+  for (const item of galleryIndex) {
     const card = document.createElement('div');
     card.className = `thumb-card${item.id === activeImageId ? ' is-active' : ''}`;
     card.setAttribute('role', 'listitem');
@@ -599,7 +630,7 @@ function renderGalleryAndPreview() {
     selectBtn.setAttribute('aria-label', `切換至 ${item.name}`);
 
     const imgEl = document.createElement('img');
-    imgEl.src = item.dataUrl;
+    imgEl.src = item.thumbDataUrl || '';
     imgEl.alt = item.name;
     imgEl.draggable = false;
     selectBtn.appendChild(imgEl);
@@ -649,11 +680,11 @@ function renderGalleryAndPreview() {
         fillColorPicker.value = item.edgeColor;
         slot.fillColor = item.edgeColor;
       }
-      renderGalleryAndPreview();
-      await persistGalleryState();
+      await renderGalleryAndPreview();
+      await persistGalleryIndexState();
       await saveCurrentScopeConfig();
       if (isAppliedOnCurrentTab) {
-        await applyActiveSlotToTab(true);
+        await applySingleSlotToTab(slot, true);
       }
     };
 
@@ -671,55 +702,52 @@ function renderGalleryAndPreview() {
   }
 }
 
-async function persistGalleryState() {
-  const activeImg = getActiveImage();
+async function persistGalleryIndexState() {
+  const activeMeta = getActiveImageMeta();
   isSavingGalleryLocally = true;
   try {
-    await chrome.storage.local.remove('currentImage');
     await chrome.storage.local.set({
-      imageGallery,
-      activeImageId: activeImg ? activeImg.id : ''
+      galleryIndex,
+      activeImageId: activeMeta ? activeMeta.id : ''
     });
-  } catch (err) {
-    console.warn('儲存圖庫至 storage 時發生容量限制:', err);
   } finally {
     isSavingGalleryLocally = false;
   }
 }
 
-async function addImageEntry({ name, size, dataUrl }) {
-  const { width, height, edgeColor } = await analyzeImageAndEdgeColor(dataUrl);
-  const entry = {
-    id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    name: name || '貼上圖片',
-    size: size || Math.round((dataUrl.length * 3) / 4),
-    width,
-    height,
-    edgeColor,
-    dataUrl
-  };
+async function addImageEntry({ name, size, dataUrl, id }) {
+  isSavingGalleryLocally = true;
+  try {
+    const { entry, galleryIndex: nextList } = await globalThis.WPImageDB.saveNewImageToGallery({
+      name,
+      size,
+      dataUrl,
+      id
+    });
+    galleryIndex = nextList;
+    activeImageId = entry.id;
 
-  imageGallery = [entry, ...imageGallery.filter((x) => x.dataUrl !== dataUrl)].slice(0, MAX_GALLERY_ITEMS);
-  activeImageId = entry.id;
+    const slot = getActiveSlot();
+    slot.boundImageId = entry.id;
+    if (!slot.useFillColor && entry.edgeColor) {
+      slot.fillColor = entry.edgeColor;
+      fillColorPicker.value = entry.edgeColor;
+    }
 
-  const slot = getActiveSlot();
-  slot.boundImageId = entry.id;
-  if (!slot.useFillColor) {
-    slot.fillColor = edgeColor;
-    fillColorPicker.value = edgeColor;
+    await renderGalleryAndPreview();
+    await saveCurrentScopeConfig();
+    return entry;
+  } finally {
+    isSavingGalleryLocally = false;
   }
-
-  renderGalleryAndPreview();
-  await persistGalleryState();
-  await saveCurrentScopeConfig();
-  return entry;
 }
 
 async function removeGalleryImage(id) {
-  const removed = imageGallery.find((x) => x.id === id);
-  imageGallery = imageGallery.filter((x) => x.id !== id);
-  if (activeImageId === id || !imageGallery.some((x) => x.id === activeImageId)) {
-    activeImageId = imageGallery[0]?.id || '';
+  const removed = galleryIndex.find((x) => x.id === id);
+  await globalThis.WPImageDB.deleteFullImage(id);
+  galleryIndex = galleryIndex.filter((x) => x.id !== id);
+  if (activeImageId === id || !galleryIndex.some((x) => x.id === activeImageId)) {
+    activeImageId = galleryIndex[0]?.id || '';
   }
 
   for (const s of slots) {
@@ -728,30 +756,40 @@ async function removeGalleryImage(id) {
     }
   }
 
-  renderGalleryAndPreview();
-  await persistGalleryState();
+  await renderGalleryAndPreview();
+  await persistGalleryIndexState();
   await saveCurrentScopeConfig();
   showStatus(removed ? `已刪除候選圖片「${removed.name}」` : '已刪除候選圖片');
 }
 
 async function clearAllGalleryImages() {
-  imageGallery = [];
+  await globalThis.WPImageDB.clearAllFullImages();
+  galleryIndex = [];
   activeImageId = '';
   for (const s of slots) {
     s.boundImageId = '';
   }
-  renderGalleryAndPreview();
-  await persistGalleryState();
+  await renderGalleryAndPreview();
+  await persistGalleryIndexState();
   await saveCurrentScopeConfig();
   showStatus('已清空所有候選圖片');
 }
 
-async function handleImageFiles(fileList) {
-  const files = Array.from(fileList || []).filter(
+async function handleIncomingFiles(fileList) {
+  const all = Array.from(fileList || []);
+  const jsonFiles = all.filter(
+    (f) => f.type === 'application/json' || /\.json$/i.test(f.name)
+  );
+  if (jsonFiles.length > 0) {
+    await importPresetFile(jsonFiles[0]);
+    return;
+  }
+
+  const files = all.filter(
     (f) => f.type.startsWith('image/') || /\.(webp|png|jpe?g|avif|gif|svg|bmp)$/i.test(f.name)
   );
   if (files.length === 0) {
-    showStatus('請提供有效的圖片檔案（WebP、PNG、JPG、AVIF、SVG）', true);
+    showStatus('請提供圖片檔（WebP、PNG、JPG、AVIF、SVG）或 .json 方案檔', true);
     return;
   }
 
@@ -763,7 +801,7 @@ async function handleImageFiles(fileList) {
 
   if (lastEntry) {
     const msg = files.length > 1 ? `已載入 ${files.length} 張候選圖片` : `已載入「${lastEntry.name}」`;
-    showStatus(`${msg}，點擊下方按鈕或縮圖即可替換`);
+    showStatus(`${msg}，點擊下方按鈕或點選網頁區塊即可套用`);
   }
 }
 
@@ -788,7 +826,7 @@ async function loadImageFromUrl(rawUrl) {
     urlInput.value = '';
     showStatus(`已載入線上圖片「${entry.name}」`);
     if (isAppliedOnCurrentTab) {
-      await applyActiveSlotToTab(true);
+      await applySingleSlotToTab(getActiveSlot(), true);
     }
   } catch (err) {
     showStatus(`無法讀取該圖片網址：${err.message || err}`, true);
@@ -797,21 +835,121 @@ async function loadImageFromUrl(rawUrl) {
   }
 }
 
-// --- Multi-Slot Management ---
+// --- Multi-Slot Management (Smart Names, Eye Toggle, Hover Webpage Highlight, Double-Click Rename) ---
+
+function createEyeSvgIcon(enabled) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '12');
+  svg.setAttribute('height', '12');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2.1');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+
+  const p1 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  p1.setAttribute('d', 'M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z');
+  svg.appendChild(p1);
+
+  const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  c.setAttribute('cx', '12');
+  c.setAttribute('cy', '12');
+  c.setAttribute('r', '3');
+  svg.appendChild(c);
+
+  if (!enabled) {
+    const slash = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    slash.setAttribute('x1', '3');
+    slash.setAttribute('y1', '3');
+    slash.setAttribute('x2', '21');
+    slash.setAttribute('y2', '21');
+    svg.appendChild(slash);
+  }
+  return svg;
+}
+
+async function triggerWebpageSlotHighlight(slot, show) {
+  const tab = await getActiveHttpTab();
+  if (!tab) return;
+  try {
+    await ensureContentScript(tab.id);
+    if (show) {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        func: (cfg) => globalThis.__WP_REPLACER_API__?.highlightSlotTarget(cfg),
+        args: [slot]
+      });
+    } else {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        func: () => globalThis.__WP_REPLACER_API__?.clearSlotHighlight()
+      });
+    }
+  } catch {}
+}
+
+async function toggleSlotVisibility(slot) {
+  slot.enabled = slot.enabled === false;
+  renderSlotBar();
+  await saveCurrentScopeConfig();
+
+  const tab = await getActiveHttpTab();
+  if (!tab) return;
+
+  try {
+    await ensureContentScript(tab.id);
+    if (!slot.enabled) {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        func: (id) => globalThis.__WP_REPLACER_API__?.restoreSlot(id),
+        args: [slot.slotId]
+      });
+      showStatus(`已暫時隱藏「${slot.title}」（再次點擊眼睛即可恢復顯示）`);
+    } else {
+      await applySingleSlotToTab(slot, false);
+    }
+  } catch {}
+}
 
 function renderSlotBar() {
   slotBar.textContent = '';
   addSlotBtn.disabled = slots.length >= MAX_SLOTS;
 
   slots.forEach((slot, idx) => {
+    slot.title = formatSlotDisplayTitle(slot, idx);
+    const isEnabled = slot.enabled !== false;
+
     const pill = document.createElement('div');
-    pill.className = `slot-pill${slot.slotId === activeSlotId ? ' is-active' : ''}`;
+    pill.className = `slot-pill${slot.slotId === activeSlotId ? ' is-active' : ''}${!isEnabled ? ' is-muted' : ''}`;
     pill.setAttribute('role', 'tab');
     pill.setAttribute('aria-selected', String(slot.slotId === activeSlotId));
+    pill.title = '點擊切換區塊 · 移過可在網頁高亮位置 · 雙擊文字可自訂名稱';
     pill.tabIndex = 0;
 
+    const eyeBtn = document.createElement('button');
+    eyeBtn.type = 'button';
+    eyeBtn.className = 'slot-eye-btn';
+    eyeBtn.title = isEnabled ? '暫時隱藏此區塊替換效果' : '恢復顯示此區塊替換效果';
+    eyeBtn.appendChild(createEyeSvgIcon(isEnabled));
+    eyeBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      await toggleSlotVisibility(slot);
+    });
+    pill.appendChild(eyeBtn);
+
     const label = document.createElement('span');
-    label.textContent = slot.title || `區塊 ${idx + 1}`;
+    label.className = 'slot-title-text';
+    label.textContent = slot.title;
+    label.addEventListener('dblclick', async (e) => {
+      e.stopPropagation();
+      const renamed = window.prompt('自訂此區塊標籤名稱（留空恢復自動命名）：', slot.customTitle || slot.title);
+      if (renamed !== null) {
+        slot.customTitle = renamed.trim().slice(0, 18);
+        renderSlotBar();
+        await saveCurrentScopeConfig();
+      }
+    });
     pill.appendChild(label);
 
     if (slots.length > 1) {
@@ -828,6 +966,12 @@ function renderSlotBar() {
     }
 
     pill.addEventListener('click', () => switchActiveSlot(slot.slotId));
+    pill.addEventListener('mouseenter', () => {
+      triggerWebpageSlotHighlight(slot, true);
+    });
+    pill.addEventListener('mouseleave', () => {
+      triggerWebpageSlotHighlight(slot, false);
+    });
     pill.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
@@ -839,8 +983,34 @@ function renderSlotBar() {
   });
 }
 
+function renderPickedTargetMeta(slot) {
+  if (slot.targetMode !== 'picked' || !slot.pickedSelector) {
+    targetMetaBar.hidden = true;
+    similarBatchRow.hidden = true;
+    return;
+  }
+
+  if (slot.boxWidth > 0 && slot.boxHeight > 0) {
+    targetSizeText.textContent = `區塊尺寸：${slot.boxWidth} × ${slot.boxHeight} px`;
+    targetMetaBar.hidden = false;
+  } else {
+    targetSizeText.textContent = '區塊已鎖定';
+    targetMetaBar.hidden = false;
+  }
+
+  const simCount = Number(slot.similarCount) || 1;
+  if (simCount > 1 && slot.similarSelector) {
+    similarBatchRow.hidden = false;
+    matchSimilarToggle.checked = Boolean(slot.matchSimilar);
+    matchSimilarLabel.textContent = `同步替換同組相似區塊（共 ${simCount} 個）`;
+  } else {
+    similarBatchRow.hidden = true;
+    matchSimilarToggle.checked = false;
+  }
+}
+
 function loadSlotIntoForm(slot) {
-  if (slot.boundImageId && imageGallery.some((g) => g.id === slot.boundImageId)) {
+  if (slot.boundImageId && galleryIndex.some((g) => g.id === slot.boundImageId)) {
     activeImageId = slot.boundImageId;
     renderGalleryAndPreview();
   }
@@ -857,7 +1027,13 @@ function loadSlotIntoForm(slot) {
     pickBtnText.textContent = '點選網頁任意圖片／區塊';
   }
 
+  renderPickedTargetMeta(slot);
+
   setRadioValue('fitMode', slot.fit || 'cover');
+
+  const posX = Number(slot.posX ?? 50);
+  posXSlider.value = String(posX);
+  posXVal.textContent = `${posX}%`;
 
   const posY = Number(slot.posY ?? 0);
   posYSlider.value = String(posY);
@@ -870,12 +1046,17 @@ function loadSlotIntoForm(slot) {
     });
   }
 
+  const scale = Number(slot.scalePercent ?? 100);
+  scaleSlider.value = String(scale);
+  scaleVal.textContent = `${scale}%`;
+
   const dim = Number(slot.dimPercent ?? 0);
   dimSlider.value = String(dim);
   dimVal.textContent = `${dim}%`;
 
   useFillColorToggle.checked = Boolean(slot.useFillColor);
-  fillColorPicker.value = slot.fillColor || getActiveImage()?.edgeColor || '#141821';
+  fillColorPicker.value = slot.fillColor || getActiveImageMeta()?.edgeColor || '#141821';
+  hideTextToggle.checked = Boolean(slot.hideInnerText);
   fixedBgToggle.checked = Boolean(slot.fixedAttachment);
 }
 
@@ -884,11 +1065,15 @@ function syncFormIntoActiveSlot() {
   slot.boundImageId = activeImageId || slot.boundImageId;
   slot.targetMode = getRadioValue('targetMode', 'auto');
   slot.keyword = keywordInput.value.trim();
+  slot.matchSimilar = !similarBatchRow.hidden && matchSimilarToggle.checked;
   slot.fit = getRadioValue('fitMode', 'cover');
-  slot.posY = Number(posYSlider.value) || 0;
+  slot.posX = Number(posXSlider.value ?? 50);
+  slot.posY = Number(posYSlider.value ?? 0);
+  slot.scalePercent = Number(scaleSlider.value) || 100;
   slot.dimPercent = Number(dimSlider.value) || 0;
   slot.useFillColor = useFillColorToggle.checked;
   slot.fillColor = fillColorPicker.value || '#141821';
+  slot.hideInnerText = hideTextToggle.checked;
   slot.fixedAttachment = fixedBgToggle.checked;
 }
 
@@ -916,9 +1101,6 @@ async function removeSlot(slotId) {
   if (!slots.length) {
     slots = [createDefaultSlot('slot-1', 1)];
   }
-  slots.forEach((s, idx) => {
-    s.title = `區塊 ${idx + 1}`;
-  });
   activeSlotId = slots[0].slotId;
   renderSlotBar();
   loadSlotIntoForm(getActiveSlot());
@@ -933,7 +1115,7 @@ async function saveCurrentScopeConfig() {
   await chrome.storage.local.set({
     globalFitSettings: {
       fit: slot.fit,
-      position: `center ${slot.posY}%`,
+      position: `${slot.posX}% ${slot.posY}%`,
       fixedAttachment: slot.fixedAttachment
     }
   });
@@ -950,7 +1132,10 @@ async function saveCurrentScopeConfig() {
     pickedPseudo: slot.pickedPseudo || null,
     pickedLabel: slot.pickedLabel,
     fit: slot.fit,
+    posX: slot.posX,
     posY: slot.posY,
+    scalePercent: slot.scalePercent,
+    hideInnerText: slot.hideInnerText,
     useFillColor: slot.useFillColor,
     fillColor: slot.fillColor,
     dimPercent: slot.dimPercent,
@@ -963,33 +1148,49 @@ async function saveCurrentScopeConfig() {
 
 async function syncTabContext() {
   const tab = await getActiveHttpTab();
-  const { domainConfigs = {}, globalFitSettings = {} } = await chrome.storage.local.get([
-    'domainConfigs',
-    'globalFitSettings'
-  ]);
+  const {
+    domainConfigs = {},
+    globalFitSettings = {},
+    pathScopedHosts = {}
+  } = await chrome.storage.local.get(['domainConfigs', 'globalFitSettings', 'pathScopedHosts']);
 
   if (!tab) {
     activeScopeKey = '';
+    activeHostname = '';
     domainBadge.textContent = '非一般網頁';
     autoApplyToggle.checked = false;
     autoApplyToggle.disabled = true;
-    compareBtn.disabled = true;
+    pathScopeToggle.checked = false;
+    pathScopeToggle.disabled = true;
+    setComparisonToolsEnabled(false);
     return;
   }
 
   autoApplyToggle.disabled = false;
+  pathScopeToggle.disabled = false;
   ensureContentScript(tab.id).catch(() => {});
+
+  const u = new URL(tab.url);
+  activeHostname = u.hostname;
+  pathScopeToggle.checked = Boolean(pathScopedHosts[activeHostname]);
+
   activeScopeKey = await resolveTabScopeKey(tab);
   domainBadge.textContent = activeScopeKey;
+  domainBadge.title = `記憶範圍：${activeScopeKey}`;
 
-  const uHost = new URL(tab.url).hostname;
-  const site = domainConfigs[activeScopeKey] || domainConfigs[uHost] || {};
+  const fallbackDomainScope = activeScopeKey.replace(/\/[^ ]+/, '');
+  const site =
+    domainConfigs[activeScopeKey] ||
+    (!pathScopedHosts[activeHostname] ? domainConfigs[fallbackDomainScope] || domainConfigs[activeHostname] : null) ||
+    {};
 
   if (Array.isArray(site.slots) && site.slots.length > 0) {
     slots = site.slots.map((s, idx) => ({
       ...createDefaultSlot(s.slotId || `slot-${idx + 1}`, idx + 1),
       ...s,
-      title: `區塊 ${idx + 1}`
+      enabled: s.enabled !== false,
+      posX: s.posX ?? 50,
+      scalePercent: s.scalePercent || 100
     }));
   } else {
     const def = createDefaultSlot('slot-1', 1);
@@ -1001,72 +1202,102 @@ async function syncTabContext() {
     def.pickedPseudo = site.pickedPseudo || null;
     def.pickedLabel = site.pickedLabel || '';
     def.fit = site.fit || globalFitSettings.fit || 'cover';
+    def.posX = site.posX ?? 50;
     def.posY = site.posY ?? 0;
+    def.scalePercent = site.scalePercent || 100;
+    def.hideInnerText = Boolean(site.hideInnerText);
     def.useFillColor = Boolean(site.useFillColor);
-    def.fillColor = site.fillColor || getActiveImage()?.edgeColor || '#141821';
+    def.fillColor = site.fillColor || getActiveImageMeta()?.edgeColor || '#141821';
     def.dimPercent = site.dimPercent ?? 0;
     def.fixedAttachment = Boolean(site.fixedAttachment ?? globalFitSettings.fixedAttachment ?? false);
     slots = [def];
   }
 
-  activeSlotId = slots[0].slotId;
+  if (!slots.some((s) => s.slotId === activeSlotId)) {
+    activeSlotId = slots[0].slotId;
+  }
   autoApplyToggle.checked = Boolean(site.autoApply);
   renderSlotBar();
   loadSlotIntoForm(getActiveSlot());
 }
 
-// --- Apply, Restore, Compare, Screenshot ---
+// --- Apply Single Slot & Apply All Enabled Slots ---
 
-async function applyActiveSlotToTab(isLiveAdjustment = false, overrideCandidateIndex = null) {
-  const activeImg = getActiveImage();
-  if (!activeImg?.dataUrl) {
-    if (!isLiveAdjustment) showStatus('請先拖入、貼上或載入一張背景圖片', true);
-    return;
-  }
+async function buildPayloadForSlot(slot, overrideCandidateIndex = null) {
+  const imgObj = await globalThis.WPImageDB.resolveImageForSlot(
+    galleryIndex,
+    activeImageId,
+    slot.boundImageId || activeImageId
+  );
+  if (!imgObj?.dataUrl) return null;
 
+  slot.boundImageId = imgObj.id;
+  const candIdx =
+    overrideCandidateIndex !== null ? overrideCandidateIndex : slot.candidateIndex || 0;
+
+  return {
+    slotId: slot.slotId,
+    dataUrl: imgObj.dataUrl,
+    imgWidth: imgObj.width || 0,
+    imgHeight: imgObj.height || 0,
+    targetMode: slot.targetMode,
+    candidateIndex: candIdx,
+    keyword: slot.keyword,
+    pickedSelector: slot.pickedSelector,
+    pickedPseudo: slot.pickedPseudo || null,
+    matchSimilar: Boolean(slot.matchSimilar),
+    similarSelector: slot.similarSelector || '',
+    boxWidth: slot.boxWidth || 0,
+    boxHeight: slot.boxHeight || 0,
+    fit: slot.fit,
+    position: `${slot.posX ?? 50}% ${slot.posY ?? 0}%`,
+    scalePercent: Number(slot.scalePercent) || 100,
+    hideInnerText: Boolean(slot.hideInnerText),
+    useFillColor: Boolean(slot.useFillColor),
+    fillColor: slot.fillColor,
+    dimPercent: Number(slot.dimPercent) || 0,
+    fixedAttachment: Boolean(slot.fixedAttachment),
+    keepObserving: autoApplyToggle.checked
+  };
+}
+
+async function applySingleSlotToTab(slot, isLiveAdjustment = false, overrideCandidateIndex = null) {
   const tab = await getActiveHttpTab();
   if (!tab) {
     if (!isLiveAdjustment) showStatus('請先切換到 http 或 https 網頁分頁再進行替換', true);
-    return;
+    return false;
   }
 
-  const slot = getActiveSlot();
+  if (slot.enabled === false) {
+    slot.enabled = true;
+    renderSlotBar();
+  }
+
   if (overrideCandidateIndex !== null) {
     slot.candidateIndex = overrideCandidateIndex;
   }
-  slot.boundImageId = activeImg.id;
-  await saveCurrentScopeConfig();
 
   if (slot.targetMode === 'keyword' && !slot.keyword) {
     if (!isLiveAdjustment) showStatus('請輸入要匹配的圖片檔名或網址關鍵字', true);
     keywordInput.focus();
-    return;
+    return false;
   }
 
   if (slot.targetMode === 'picked' && !slot.pickedSelector) {
-    if (!isLiveAdjustment) showStatus('請先點擊「在網頁點選目標區塊」鎖定要替換的位置', true);
-    return;
+    if (!isLiveAdjustment) showStatus('請先點擊「點選網頁任意圖片／區塊」鎖定目標位置', true);
+    return false;
   }
+
+  const payload = await buildPayloadForSlot(slot, overrideCandidateIndex);
+  if (!payload) {
+    if (!isLiveAdjustment) showStatus('請先拖入、貼上或載入一張圖片', true);
+    return false;
+  }
+
+  await saveCurrentScopeConfig();
 
   try {
     await ensureContentScript(tab.id);
-    const payload = {
-      slotId: slot.slotId,
-      dataUrl: activeImg.dataUrl,
-      targetMode: slot.targetMode,
-      candidateIndex: slot.candidateIndex || 0,
-      keyword: slot.keyword,
-      pickedSelector: slot.pickedSelector,
-      pickedPseudo: slot.pickedPseudo || null,
-      fit: slot.fit,
-      position: `center ${slot.posY}%`,
-      useFillColor: slot.useFillColor,
-      fillColor: slot.fillColor,
-      dimPercent: slot.dimPercent,
-      fixedAttachment: slot.fixedAttachment,
-      keepObserving: autoApplyToggle.checked
-    };
-
     const execResults = await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
       func: (cfg) => globalThis.__WP_REPLACER_API__?.apply(cfg),
@@ -1075,8 +1306,7 @@ async function applyActiveSlotToTab(isLiveAdjustment = false, overrideCandidateI
 
     const okResults = (execResults || []).map((r) => r?.result).filter((res) => res?.ok);
     if (okResults.length > 0) {
-      isAppliedOnCurrentTab = true;
-      compareBtn.disabled = false;
+      setComparisonToolsEnabled(true);
       const primaryRes = okResults.find((r) => r.targetLabel) || okResults[0];
       const primaryLabel = primaryRes.targetLabel || '主背景';
       totalDetectedCandidates = primaryRes.totalCandidates || 1;
@@ -1089,22 +1319,50 @@ async function applyActiveSlotToTab(isLiveAdjustment = false, overrideCandidateI
           ? { index: slot.candidateIndex, total: totalDetectedCandidates }
           : null;
 
-      showStatus(`[${slot.title}] 已替換：${primaryLabel}`, false, layerInfo);
-    } else {
-      const firstErr = (execResults || []).map((r) => r?.result?.message).find(Boolean);
-      showStatus(firstErr || '未偵測到背景區塊，請切換至「點選區塊」直接點擊網頁背景', true);
+      const batchNote = primaryRes.count > 1 ? `（共 ${primaryRes.count} 處）` : '';
+      showStatus(`[${slot.title}] 已套用：${primaryLabel}${batchNote}`, false, layerInfo);
+      return true;
     }
+
+    if (!isLiveAdjustment) {
+      const firstErr = (execResults || []).map((r) => r?.result?.message).find(Boolean);
+      showStatus(firstErr || '未偵測到目標區塊，請改用「點選區塊」直接點擊網頁元件', true);
+    }
+    return false;
   } catch (err) {
-    showStatus(`無法在此頁面執行替換：${err.message || err}`, true);
+    if (!isLiveAdjustment) showStatus(`無法在此頁面執行替換：${err.message || err}`, true);
+    return false;
+  }
+}
+
+async function applyAllEnabledSlotsToTab() {
+  syncFormIntoActiveSlot();
+  const active = getActiveSlot();
+  const others = slots.filter(
+    (s) =>
+      s.slotId !== active.slotId &&
+      s.enabled !== false &&
+      (s.targetMode === 'auto' ||
+        (s.targetMode === 'picked' && s.pickedSelector) ||
+        (s.targetMode === 'keyword' && s.keyword))
+  );
+
+  for (const s of others) {
+    await applySingleSlotToTab(s, true);
+  }
+  const ok = await applySingleSlotToTab(active, false);
+  if (ok && others.length > 0) {
+    showStatus(`已套用此頁共 ${others.length + 1} 個啟用中的區塊`);
   }
 }
 
 function scheduleLiveApply() {
-  if (!isAppliedOnCurrentTab || !getActiveImage()) return;
+  if (!isAppliedOnCurrentTab || !getActiveImageMeta()) return;
   if (liveSliderRaf) cancelAnimationFrame(liveSliderRaf);
   liveSliderRaf = requestAnimationFrame(async () => {
     liveSliderRaf = 0;
-    await applyActiveSlotToTab(true);
+    syncFormIntoActiveSlot();
+    await applySingleSlotToTab(getActiveSlot(), true);
   });
 }
 
@@ -1125,15 +1383,19 @@ async function restoreActiveTab() {
     await ensureContentScript(tab.id);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
-      func: () => globalThis.__WP_REPLACER_API__?.restoreAll()
+      func: () => {
+        globalThis.__WP_REPLACER_API__?.stopSplitCompare(false);
+        globalThis.__WP_REPLACER_API__?.restoreAll();
+      }
     });
-    isAppliedOnCurrentTab = false;
-    compareBtn.disabled = true;
-    showStatus('已還原頁面所有原始背景');
+    setComparisonToolsEnabled(false);
+    showStatus('已還原頁面所有原始畫面');
   } catch {
     showStatus('已還原設定（若畫面未更新可重新整理頁面）');
   }
 }
+
+// --- Compare (Hold-to-Compare & Interactive Split Slider) ---
 
 async function setHoldCompareState(showOriginal) {
   const tab = await getActiveHttpTab();
@@ -1146,6 +1408,182 @@ async function setHoldCompareState(showOriginal) {
       args: [showOriginal]
     });
   } catch {}
+}
+
+function waitAnimationFrames(ms = 70) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function toggleInteractiveSplitCompare() {
+  const tab = await getActiveHttpTab();
+  if (!tab) return;
+
+  try {
+    await ensureContentScript(tab.id);
+    if (isSplitActive) {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => globalThis.__WP_REPLACER_API__?.stopSplitCompare(false)
+      });
+      isSplitActive = false;
+      splitCompareBtn.classList.remove('is-active');
+      showStatus('已關閉分割對比線');
+      return;
+    }
+
+    splitCompareBtn.disabled = true;
+    showStatus('正在準備分割對比畫面...');
+
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: () => {
+        globalThis.__WP_REPLACER_API__?.setCleanCaptureMode(true);
+        return globalThis.__WP_REPLACER_API__?.setCompareOriginal(true);
+      }
+    });
+    await waitAnimationFrames(85);
+    const beforePng = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: () => globalThis.__WP_REPLACER_API__?.setCompareOriginal(false)
+    });
+    await waitAnimationFrames(55);
+
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: (beforeUrl) => globalThis.__WP_REPLACER_API__?.startSplitCompare(beforeUrl),
+      args: [beforePng]
+    });
+
+    isSplitActive = true;
+    splitCompareBtn.classList.add('is-active');
+    showStatus('已於網頁開啟分割對比線，可直接拖拉中間藍色圓鈕左右檢視（按 Esc 結束）');
+  } catch (err) {
+    showStatus(`開啟分割對比失敗：${err?.message || err}`, true);
+  } finally {
+    splitCompareBtn.disabled = !isAppliedOnCurrentTab;
+  }
+}
+
+// --- Single Screenshot & Side-by-Side Before/After Composite PNG Export ---
+
+function loadImageElement(dataUrl) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('載入截圖影像失敗'));
+    img.src = dataUrl;
+  });
+}
+
+async function exportSideBySideComparison() {
+  const tab = await getActiveHttpTab();
+  if (!tab) {
+    showStatus('請先切換至要截圖的網頁分頁', true);
+    return;
+  }
+
+  sideBySideBtn.disabled = true;
+  try {
+    showStatus('正在擷取改版前／後畫面並合成並排驗收圖...');
+    await ensureContentScript(tab.id);
+
+    // 1. 隱藏頁面上所有懸浮線與提示，先拍「原始畫面」
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: () => {
+        globalThis.__WP_REPLACER_API__?.setCleanCaptureMode(true);
+        return globalThis.__WP_REPLACER_API__?.setCompareOriginal(true);
+      }
+    });
+    await waitAnimationFrames(95);
+    const beforePng = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+
+    // 2. 切回「替換預覽」再拍一張，並恢復原本的分割線顯示狀態
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: () => globalThis.__WP_REPLACER_API__?.setCompareOriginal(false)
+    });
+    await waitAnimationFrames(85);
+    const afterPng = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => globalThis.__WP_REPLACER_API__?.setCleanCaptureMode(false)
+    });
+
+    // 3. 合成高品質左右並排驗收圖（附深色標題列）
+    const [beforeImg, afterImg] = await Promise.all([
+      loadImageElement(beforePng),
+      loadImageElement(afterPng)
+    ]);
+
+    const w = beforeImg.naturalWidth;
+    const h = beforeImg.naturalHeight;
+    const pad = Math.max(20, Math.round(w * 0.015));
+    const headerH = Math.max(52, Math.round(h * 0.055));
+    const totalW = w * 2 + pad * 3;
+    const totalH = h + headerH + pad * 2;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = totalW;
+    canvas.height = totalH;
+    const ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, totalW, totalH);
+
+    const fontSize = Math.max(20, Math.round(headerH * 0.42));
+    ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang TC", "Microsoft JhengHei", sans-serif`;
+    ctx.textBaseline = 'middle';
+    const titleY = pad + headerH / 2;
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText('原始畫面 (Before)', pad + 8, titleY);
+
+    ctx.fillStyle = '#60a5fa';
+    const rightX = pad * 2 + w;
+    ctx.fillText(`替換預覽 (After) — ${activeScopeKey || activeHostname}`, rightX + 8, titleY);
+
+    const imgY = pad + headerH;
+    ctx.drawImage(beforeImg, pad, imgY, w, h);
+    ctx.drawImage(afterImg, rightX, imgY, w, h);
+
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(pad, imgY, w, h);
+    ctx.strokeRect(rightX, imgY, w, h);
+
+    const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+    if (!blob) throw new Error('合成圖片失敗');
+
+    // 自動複製到剪貼簿並同時下載 PNG 檔案
+    let copied = false;
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      copied = true;
+    } catch {}
+
+    const safeHost = (activeHostname || 'compare').replace(/[^a-z0-9.-]/gi, '_');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const objUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objUrl;
+    link.download = `before-after-${safeHost}-${stamp}.png`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 3000);
+
+    showStatus(
+      copied
+        ? '已下載「改版前／後並排驗收圖」並同步複製到剪貼簿，可直接貼上分享！'
+        : '已下載「改版前／後並排驗收圖」！'
+    );
+  } catch (err) {
+    showStatus(`產生並排驗收圖失敗：${err?.message || err}`, true);
+  } finally {
+    sideBySideBtn.disabled = !isAppliedOnCurrentTab;
+  }
 }
 
 async function capturePreviewScreenshot(mode) {
@@ -1163,7 +1601,7 @@ async function capturePreviewScreenshot(mode) {
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
       showStatus('已將預覽截圖複製到剪貼簿，可直接貼上分享');
     } else {
-      const safeHost = (activeScopeKey || 'preview').replace(/[^a-z0-9.-]/gi, '_');
+      const safeHost = (activeHostname || 'preview').replace(/[^a-z0-9.-]/gi, '_');
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       const link = document.createElement('a');
       link.href = pngDataUrl;
@@ -1173,6 +1611,183 @@ async function capturePreviewScreenshot(mode) {
     }
   } catch (err) {
     showStatus(`截圖失敗：${err.message || err}`, true);
+  }
+}
+
+// --- Original Target Size Copy & Original Asset Extractor ---
+
+async function copyTargetDimensions() {
+  const slot = getActiveSlot();
+  if (!(slot.boxWidth > 0 && slot.boxHeight > 0)) {
+    showStatus('尚未取得目標區塊尺寸', true);
+    return;
+  }
+  const text = `${slot.boxWidth}x${slot.boxHeight}`;
+  try {
+    await navigator.clipboard.writeText(text);
+    showStatus(`已複製區塊尺寸「${slot.boxWidth} × ${slot.boxHeight} px」至剪貼簿`);
+  } catch {
+    showStatus(`目標區塊尺寸為 ${slot.boxWidth} × ${slot.boxHeight} px`);
+  }
+}
+
+async function extractAndCollectOriginalAsset() {
+  const tab = await getActiveHttpTab();
+  if (!tab) return;
+  const slot = getActiveSlot();
+  extractOrigBtn.disabled = true;
+  try {
+    await ensureContentScript(tab.id);
+    const execRes = await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: (cfg) => globalThis.__WP_REPLACER_API__?.extractTargetOriginalAsset(cfg),
+      args: [slot]
+    });
+
+    const found = (execRes || []).map((r) => r?.result).find((r) => r?.ok || r?.rawUrl);
+    if (!found) {
+      const msg = (execRes || []).map((r) => r?.result?.message).find(Boolean);
+      showStatus(msg || '此區塊原本無背景圖片檔（可能為純色或漸層）', true);
+      return;
+    }
+
+    let dataUrl = found.dataUrl || '';
+    if (!dataUrl && found.rawUrl) {
+      const resp = await fetch(found.rawUrl);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      dataUrl = await readFileAsDataUrl(blob);
+    }
+
+    if (!dataUrl) {
+      showStatus('無法擷取該區塊原始圖片', true);
+      return;
+    }
+
+    const prevBound = slot.boundImageId;
+    const entry = await addImageEntry({
+      name: `原圖-${found.fileName || 'asset.png'}`,
+      dataUrl
+    });
+    // 保留當前插槽原綁定圖不被蓋掉（若原本已有選圖），同時下載一份原圖給使用者
+    if (prevBound && prevBound !== entry.id) {
+      slot.boundImageId = prevBound;
+      activeImageId = prevBound;
+      await renderGalleryAndPreview();
+      await saveCurrentScopeConfig();
+    }
+
+    const dl = document.createElement('a');
+    dl.href = dataUrl;
+    dl.download = found.fileName || 'original-asset.png';
+    dl.click();
+
+    const natInfo =
+      entry.width && entry.height ? `（原圖解析度 ${entry.width}×${entry.height}）` : '';
+    showStatus(`已下載原圖並收錄至候選圖庫${natInfo}`);
+  } catch (err) {
+    showStatus(`擷取原圖失敗：${err?.message || err}`, true);
+  } finally {
+    extractOrigBtn.disabled = false;
+  }
+}
+
+// --- Whole-Page Multi-Slot Preset JSON Export & Import ---
+
+async function exportCurrentPagePreset() {
+  syncFormIntoActiveSlot();
+  const usedImageIds = new Set();
+  for (const s of slots) {
+    const id = s.boundImageId || activeImageId;
+    if (id) usedImageIds.add(id);
+  }
+  if (activeImageId) usedImageIds.add(activeImageId);
+
+  const embeddedImages = [];
+  for (const imgId of usedImageIds) {
+    const meta = galleryIndex.find((g) => g.id === imgId);
+    const dataUrl = await globalThis.WPImageDB.getFullImageDataUrl(imgId);
+    if (meta && dataUrl) {
+      embeddedImages.push({
+        id: meta.id,
+        name: meta.name,
+        size: meta.size,
+        width: meta.width,
+        height: meta.height,
+        edgeColor: meta.edgeColor,
+        dataUrl
+      });
+    }
+  }
+
+  if (embeddedImages.length === 0) {
+    showStatus('請先載入至少一張圖片後再匯出方案', true);
+    return;
+  }
+
+  const preset = {
+    format: 'wp-replacer-preset',
+    version: chrome.runtime.getManifest().version,
+    exportedAt: new Date().toISOString(),
+    scopeKey: activeScopeKey,
+    hostname: activeHostname,
+    autoApply: autoApplyToggle.checked,
+    slots,
+    images: embeddedImages
+  };
+
+  const jsonBlob = new Blob([JSON.stringify(preset, null, 2)], { type: 'application/json' });
+  const safeHost = (activeHostname || 'page').replace(/[^a-z0-9.-]/gi, '_');
+  const stamp = new Date().toISOString().slice(0, 10);
+  const url = URL.createObjectURL(jsonBlob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${safeHost}-換圖方案-${stamp}.wp-preset.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+  showStatus(`已匯出此頁換圖方案（含 ${slots.length} 個區塊與 ${embeddedImages.length} 張圖片），可傳給同事直接拖入面板載入！`);
+}
+
+async function importPresetFile(file) {
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    if (parsed?.format !== 'wp-replacer-preset' || !Array.isArray(parsed.slots)) {
+      throw new Error('非有效的換圖方案檔格式');
+    }
+
+    const idRemap = new Map();
+    if (Array.isArray(parsed.images)) {
+      for (const img of parsed.images) {
+        if (!img?.dataUrl) continue;
+        const saved = await addImageEntry({
+          name: img.name || '匯入圖片',
+          size: img.size,
+          dataUrl: img.dataUrl
+        });
+        idRemap.set(img.id, saved.id);
+      }
+    }
+
+    slots = parsed.slots.slice(0, MAX_SLOTS).map((s, idx) => ({
+      ...createDefaultSlot(s.slotId || `slot-${idx + 1}`, idx + 1),
+      ...s,
+      boundImageId: idRemap.get(s.boundImageId) || s.boundImageId || activeImageId,
+      enabled: s.enabled !== false
+    }));
+
+    activeSlotId = slots[0]?.slotId || 'slot-1';
+    if (typeof parsed.autoApply === 'boolean') {
+      autoApplyToggle.checked = parsed.autoApply;
+    }
+
+    renderSlotBar();
+    loadSlotIntoForm(getActiveSlot());
+    await saveCurrentScopeConfig();
+    await applyAllEnabledSlotsToTab();
+    showStatus(`已成功匯入並套用換圖方案（共 ${slots.length} 個區塊）！`);
+  } catch (err) {
+    showStatus(`匯入方案失敗：${err?.message || err}`, true);
   }
 }
 
@@ -1211,7 +1826,7 @@ dropZone.addEventListener('keydown', (e) => {
 
 fileInput.addEventListener('change', async () => {
   if (fileInput.files?.length) {
-    await handleImageFiles(fileInput.files);
+    await handleIncomingFiles(fileInput.files);
     fileInput.value = '';
   }
 });
@@ -1231,11 +1846,10 @@ window.addEventListener('drop', async (e) => {
   e.preventDefault();
   dropZone.classList.remove('drag-over');
   if (e.dataTransfer?.files?.length) {
-    await handleImageFiles(e.dataTransfer.files);
+    await handleIncomingFiles(e.dataTransfer.files);
   }
 });
 
-// 支援在側邊欄任意處按 Cmd+V / Ctrl+V 直接貼上剪貼簿圖片或圖片網址
 window.addEventListener('paste', async (e) => {
   const items = Array.from(e.clipboardData?.items || []);
   const imgFiles = items
@@ -1245,9 +1859,9 @@ window.addEventListener('paste', async (e) => {
 
   if (imgFiles.length > 0) {
     e.preventDefault();
-    await handleImageFiles(imgFiles);
+    await handleIncomingFiles(imgFiles);
     if (isAppliedOnCurrentTab) {
-      await applyActiveSlotToTab(true);
+      await applySingleSlotToTab(getActiveSlot(), true);
     }
     return;
   }
@@ -1277,6 +1891,21 @@ urlInput.addEventListener('keydown', async (e) => {
   }
 });
 
+importPresetBtn.addEventListener('click', () => {
+  presetFileInput.click();
+});
+
+presetFileInput.addEventListener('change', async () => {
+  if (presetFileInput.files?.[0]) {
+    await importPresetFile(presetFileInput.files[0]);
+    presetFileInput.value = '';
+  }
+});
+
+exportPresetBtn.addEventListener('click', async () => {
+  await exportCurrentPagePreset();
+});
+
 addSlotBtn.addEventListener('click', async () => {
   if (slots.length >= MAX_SLOTS) return;
   syncFormIntoActiveSlot();
@@ -1295,18 +1924,53 @@ addSlotBtn.addEventListener('click', async () => {
 document.querySelectorAll('input[name="targetMode"]').forEach((radio) => {
   radio.addEventListener('change', async () => {
     updateModePanels();
+    syncFormIntoActiveSlot();
+    renderSlotBar();
+    renderPickedTargetMeta(getActiveSlot());
     await saveCurrentScopeConfig();
   });
 });
 
 keywordInput.addEventListener('change', async () => {
+  syncFormIntoActiveSlot();
+  renderSlotBar();
   await saveCurrentScopeConfig();
+});
+
+copySizeBtn.addEventListener('click', async () => {
+  await copyTargetDimensions();
+});
+
+extractOrigBtn.addEventListener('click', async () => {
+  await extractAndCollectOriginalAsset();
+});
+
+matchSimilarToggle.addEventListener('change', async () => {
+  syncFormIntoActiveSlot();
+  await saveCurrentScopeConfig();
+  if (getActiveImageMeta()) {
+    await applySingleSlotToTab(getActiveSlot(), false);
+  }
+});
+
+resetTransformBtn.addEventListener('click', async () => {
+  const slot = getActiveSlot();
+  slot.posX = 50;
+  slot.posY = slot.targetMode === 'auto' ? 0 : 50;
+  slot.scalePercent = 100;
+  slot.dimPercent = 0;
+  loadSlotIntoForm(slot);
+  await saveCurrentScopeConfig();
+  if (isAppliedOnCurrentTab) {
+    await applySingleSlotToTab(slot, true);
+  }
+  showStatus('已重設此區塊的位置、縮放倍率與壓暗比例');
 });
 
 document.querySelectorAll('input[name="fitMode"]').forEach((radio) => {
   radio.addEventListener('change', async () => {
     await saveCurrentScopeConfig();
-    if (isAppliedOnCurrentTab) await applyActiveSlotToTab(true);
+    if (isAppliedOnCurrentTab) await applySingleSlotToTab(getActiveSlot(), true);
   });
 });
 
@@ -1315,8 +1979,17 @@ document.querySelectorAll('input[name="posMode"]').forEach((radio) => {
     posYSlider.value = radio.value;
     posYVal.textContent = `${radio.value}%`;
     await saveCurrentScopeConfig();
-    if (isAppliedOnCurrentTab) await applyActiveSlotToTab(true);
+    if (isAppliedOnCurrentTab) await applySingleSlotToTab(getActiveSlot(), true);
   });
+});
+
+posXSlider.addEventListener('input', () => {
+  posXVal.textContent = `${posXSlider.value}%`;
+  scheduleLiveApply();
+});
+
+posXSlider.addEventListener('change', async () => {
+  await saveCurrentScopeConfig();
 });
 
 posYSlider.addEventListener('input', () => {
@@ -1336,6 +2009,15 @@ posYSlider.addEventListener('change', async () => {
   await saveCurrentScopeConfig();
 });
 
+scaleSlider.addEventListener('input', () => {
+  scaleVal.textContent = `${scaleSlider.value}%`;
+  scheduleLiveApply();
+});
+
+scaleSlider.addEventListener('change', async () => {
+  await saveCurrentScopeConfig();
+});
+
 dimSlider.addEventListener('input', () => {
   dimVal.textContent = `${dimSlider.value}%`;
   scheduleLiveApply();
@@ -1347,7 +2029,7 @@ dimSlider.addEventListener('change', async () => {
 
 useFillColorToggle.addEventListener('change', async () => {
   await saveCurrentScopeConfig();
-  if (isAppliedOnCurrentTab) await applyActiveSlotToTab(true);
+  if (isAppliedOnCurrentTab) await applySingleSlotToTab(getActiveSlot(), true);
 });
 
 fillColorPicker.addEventListener('input', () => {
@@ -1362,24 +2044,66 @@ fillColorPicker.addEventListener('change', async () => {
 });
 
 sampleEdgeBtn.addEventListener('click', async () => {
-  const activeImg = getActiveImage();
+  const activeImg = getActiveImageMeta();
   const color = activeImg?.edgeColor || '#141821';
   fillColorPicker.value = color;
   useFillColorToggle.checked = true;
   await saveCurrentScopeConfig();
-  if (isAppliedOnCurrentTab) await applyActiveSlotToTab(true);
+  if (isAppliedOnCurrentTab) await applySingleSlotToTab(getActiveSlot(), true);
   showStatus(`已套用圖片邊緣主色（${color}）填補留白`);
+});
+
+hideTextToggle.addEventListener('change', async () => {
+  await saveCurrentScopeConfig();
+  if (isAppliedOnCurrentTab) await applySingleSlotToTab(getActiveSlot(), true);
 });
 
 fixedBgToggle.addEventListener('change', async () => {
   await saveCurrentScopeConfig();
-  if (isAppliedOnCurrentTab) await applyActiveSlotToTab(true);
+  if (isAppliedOnCurrentTab) await applySingleSlotToTab(getActiveSlot(), true);
+});
+
+pathScopeToggle.addEventListener('change', async () => {
+  if (!activeHostname) return;
+  syncFormIntoActiveSlot();
+  const prevSlotsSnapshot = JSON.parse(JSON.stringify(slots));
+  const prevAutoApply = autoApplyToggle.checked;
+
+  const { pathScopedHosts = {}, domainConfigs = {} } = await chrome.storage.local.get([
+    'pathScopedHosts',
+    'domainConfigs'
+  ]);
+
+  if (pathScopeToggle.checked) {
+    pathScopedHosts[activeHostname] = true;
+  } else {
+    delete pathScopedHosts[activeHostname];
+  }
+  await chrome.storage.local.set({ pathScopedHosts });
+
+  const tab = await getActiveHttpTab();
+  if (tab) {
+    const nextScope = await resolveTabScopeKey(tab);
+    if (nextScope && !domainConfigs[nextScope]) {
+      activeScopeKey = nextScope;
+      slots = prevSlotsSnapshot;
+      autoApplyToggle.checked = prevAutoApply;
+      await saveCurrentScopeConfig();
+    }
+  }
+
+  await syncTabContext();
+  showStatus(
+    pathScopeToggle.checked
+      ? `已切換為子頁面獨立記憶（${activeScopeKey}）`
+      : `已切換為同網域共用記憶（${activeScopeKey}）`
+  );
 });
 
 autoApplyToggle.addEventListener('change', async () => {
   await saveCurrentScopeConfig();
-  if (autoApplyToggle.checked && getActiveImage()) {
-    await applyActiveSlotToTab(true);
+  if (autoApplyToggle.checked && getActiveImageMeta()) {
+    await applyAllEnabledSlotsToTab();
   }
 });
 
@@ -1388,21 +2112,20 @@ pickElementBtn.addEventListener('click', async () => {
 });
 
 applyBtn.addEventListener('click', async () => {
-  await applyActiveSlotToTab(false);
+  await applyAllEnabledSlotsToTab();
 });
 
 cycleLayerBtn.addEventListener('click', async () => {
   if (totalDetectedCandidates <= 1) return;
   const slot = getActiveSlot();
   const nextIdx = ((slot.candidateIndex || 0) + 1) % totalDetectedCandidates;
-  await applyActiveSlotToTab(false, nextIdx);
+  await applySingleSlotToTab(slot, false, nextIdx);
 });
 
 restoreBtn.addEventListener('click', async () => {
   await restoreActiveTab();
 });
 
-// 按住對比原圖（支援滑鼠按住與鍵盤空白鍵按住）
 compareBtn.addEventListener('pointerdown', async () => {
   if (compareBtn.disabled) return;
   await setHoldCompareState(true);
@@ -1430,6 +2153,14 @@ compareBtn.addEventListener('keyup', async (e) => {
   }
 });
 
+splitCompareBtn.addEventListener('click', async () => {
+  await toggleInteractiveSplitCompare();
+});
+
+sideBySideBtn.addEventListener('click', async () => {
+  await exportSideBySideComparison();
+});
+
 versionBtn.addEventListener('click', async () => {
   await triggerUpdateCheck(true);
 });
@@ -1455,8 +2186,15 @@ chrome.runtime.onMessage.addListener(async (message) => {
     pickBtnText.textContent = '重新點選目標圖片／區塊';
     const slot = slots.find((s) => s.slotId === message.slotId) || getActiveSlot();
     slot.targetMode = 'picked';
+    slot.shortTitle = message.shortTitle || slot.shortTitle || '區塊';
     slot.pickedSelector = message.selector || '';
     slot.pickedPseudo = message.pickedPseudo || null;
+    slot.similarSelector = message.similarSelector || '';
+    slot.similarCount = Number(message.similarCount) || 1;
+    slot.matchSimilar = false;
+    slot.boxWidth = Number(message.boxWidth) || 0;
+    slot.boxHeight = Number(message.boxHeight) || 0;
+    slot.detectedUrl = message.detectedUrl || '';
     slot.pickedLabel = message.label || '';
     if (message.recommendedFit) {
       slot.fit = message.recommendedFit;
@@ -1469,8 +2207,8 @@ chrome.runtime.onMessage.addListener(async (message) => {
     loadSlotIntoForm(slot);
     await saveCurrentScopeConfig();
 
-    if (getActiveImage()?.dataUrl) {
-      await applyActiveSlotToTab(false);
+    if (getActiveImageMeta()) {
+      await applySingleSlotToTab(slot, false);
     } else {
       showStatus(`已為「${slot.title}」鎖定「${slot.pickedLabel || slot.pickedSelector}」，拖入或選取圖片即可套用`);
     }
@@ -1481,10 +2219,12 @@ chrome.runtime.onMessage.addListener(async (message) => {
       renderSlotBar();
       loadSlotIntoForm(getActiveSlot());
     }
-    isAppliedOnCurrentTab = true;
-    compareBtn.disabled = false;
+    setComparisonToolsEnabled(true);
     const cur = getActiveSlot();
     showStatus(`[${cur.title}] 已透過右鍵替換：${cur.pickedLabel || cur.pickedSelector}`);
+  } else if (message?.type === 'SPLIT_COMPARE_CLOSED') {
+    isSplitActive = false;
+    splitCompareBtn.classList.remove('is-active');
   } else if (message?.type === 'PICKER_CANCELLED') {
     const slot = getActiveSlot();
     pickBtnText.textContent = slot.pickedSelector ? '重新點選目標圖片／區塊' : '點選網頁任意圖片／區塊';
@@ -1492,29 +2232,27 @@ chrome.runtime.onMessage.addListener(async (message) => {
   }
 });
 
-// 監聽右鍵收錄圖片、其他視窗刪除、快捷鍵切圖或背景自動檢查到新版時的 storage 更新，即時同步側邊欄
-chrome.storage.onChanged.addListener((changes, area) => {
+chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== 'local') return;
   if ('updateInfo' in changes) {
     renderUpdateBanner(changes.updateInfo.newValue);
   }
   if (isSavingGalleryLocally) return;
-  if ('imageGallery' in changes || 'activeImageId' in changes) {
-    if ('imageGallery' in changes) {
-      imageGallery = Array.isArray(changes.imageGallery.newValue)
-        ? changes.imageGallery.newValue
+  if ('galleryIndex' in changes || 'activeImageId' in changes) {
+    if ('galleryIndex' in changes) {
+      galleryIndex = Array.isArray(changes.galleryIndex.newValue)
+        ? changes.galleryIndex.newValue
         : [];
     }
     if ('activeImageId' in changes) {
-      activeImageId = changes.activeImageId.newValue || imageGallery[0]?.id || '';
+      activeImageId = changes.activeImageId.newValue || galleryIndex[0]?.id || '';
     }
-    renderGalleryAndPreview();
+    await renderGalleryAndPreview();
   }
 });
 
 chrome.tabs.onActivated.addListener(async () => {
-  isAppliedOnCurrentTab = false;
-  compareBtn.disabled = true;
+  setComparisonToolsEnabled(false);
   cycleLayerBtn.hidden = true;
   await syncTabContext();
   await triggerUpdateCheck(false);
@@ -1526,24 +2264,13 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
   }
 });
 
-// 初始化（相容舊版 currentImage 自動升級至多圖候選清單）
+// 初始化（自動將舊版 Base64 圖庫遷移至高速 IndexedDB）
 (async () => {
-  const stored = await chrome.storage.local.get(['imageGallery', 'activeImageId', 'currentImage']);
-  if (Array.isArray(stored.imageGallery)) {
-    imageGallery = stored.imageGallery;
-    activeImageId = stored.activeImageId || imageGallery[0]?.id || '';
-  } else if (stored.currentImage?.dataUrl) {
-    const upgraded = {
-      id: `img-migrated-${Date.now()}`,
-      edgeColor: '#141821',
-      ...stored.currentImage
-    };
-    imageGallery = [upgraded];
-    activeImageId = upgraded.id;
-    await persistGalleryState();
-  }
+  const migrated = await globalThis.WPImageDB.ensureGalleryMigrated();
+  galleryIndex = migrated.galleryIndex;
+  activeImageId = migrated.activeImageId;
 
-  renderGalleryAndPreview();
+  await renderGalleryAndPreview();
   await syncTabContext();
 
   const { updateInfo } = await chrome.storage.local.get('updateInfo');

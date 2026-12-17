@@ -1,4 +1,7 @@
-// Manifest V3 Service Worker v2.0.0 — stateless (all state stored in chrome.storage.local)
+// Manifest V3 Service Worker v3.0.0 — IndexedDB image store, anti-hotlink image capture,
+// SPA route scope switching, instant GitHub API update checks, and right-click specific-block sync.
+
+importScripts('shared/image-db.js');
 
 const MENU_REPLACE_HERE = 'wp-replace-clicked-element';
 const MENU_COLLECT_IMAGE = 'wp-collect-image-to-gallery';
@@ -111,12 +114,19 @@ async function setupContextMenus() {
     });
     chrome.contextMenus.create({
       id: MENU_RESTORE_ALL,
-      title: '還原此頁所有原始背景',
+      title: '還原此頁所有原始畫面',
       contexts: ['page', 'frame', 'image', 'link', 'selection']
     });
   } catch (err) {
     console.error('建立右鍵選單失敗:', err);
   }
+}
+
+async function ensureReplacerInjected(tabId) {
+  await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    files: ['content/replacer.js']
+  });
 }
 
 async function injectReplacerIntoAllOpenTabs() {
@@ -137,6 +147,7 @@ setupUpdateAlarm();
 
 chrome.runtime.onInstalled.addListener(async (details) => {
   await initPanelBehavior();
+  await globalThis.WPImageDB.ensureGalleryMigrated();
   await setupContextMenus();
   await setupUpdateAlarm();
   await injectReplacerIntoAllOpenTabs();
@@ -150,6 +161,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 });
 
 chrome.runtime.onStartup.addListener(async () => {
+  await globalThis.WPImageDB.ensureGalleryMigrated();
   await setupUpdateAlarm();
   await injectReplacerIntoAllOpenTabs();
   await checkGithubUpdate();
@@ -157,7 +169,7 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm?.name === UPDATE_ALARM_NAME) {
-    await checkGithubUpdate();
+    await checkGithubUpdate(false);
   } else if (alarm?.name === 'wp-clear-ok-badge') {
     const { updateInfo } = await chrome.storage.local.get('updateInfo');
     if (!updateInfo?.hasUpdate) {
@@ -166,20 +178,39 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 });
 
-// 依網址與實際視窗模式自動區分同網域下的「Web版」與「手機版」（即使同一個響應式網址如 /Login 也能各自綁定橫圖與直圖）
-async function resolveTabScopeKey(tab) {
-  const urlStr = tab?.url;
+// 依網址、子路徑開關與視窗模式區分「Web版」與「手機版」
+async function resolveTabScopeKey(tab, overrideUrl = null) {
+  const urlStr = overrideUrl || tab?.url;
   if (!urlStr || (!urlStr.startsWith('http://') && !urlStr.startsWith('https://'))) {
     return null;
   }
   try {
     const u = new URL(urlStr);
     const p = u.pathname.toLowerCase();
-    if (p === '/m' || p.startsWith('/m/') || p === '/mobile' || p.startsWith('/mobile/') || p === '/h5' || p.startsWith('/h5/')) {
-      return `${u.hostname} (手機版)`;
+    const { pathScopedHosts = {} } = await chrome.storage.local.get('pathScopedHosts');
+    const usePathScope = Boolean(pathScopedHosts[u.hostname]);
+    const cleanPath = u.pathname.replace(/\/+$/, '') || '/';
+    const baseScope = usePathScope ? `${u.hostname}${cleanPath}` : u.hostname;
+
+    if (
+      p === '/m' ||
+      p.startsWith('/m/') ||
+      p === '/mobile' ||
+      p.startsWith('/mobile/') ||
+      p === '/h5' ||
+      p.startsWith('/h5/')
+    ) {
+      return `${baseScope} (手機版)`;
     }
-    if (p === '/c' || p.startsWith('/c/') || p === '/pc' || p.startsWith('/pc/') || p === '/web' || p.startsWith('/web/')) {
-      return `${u.hostname} (Web版)`;
+    if (
+      p === '/c' ||
+      p.startsWith('/c/') ||
+      p === '/pc' ||
+      p.startsWith('/pc/') ||
+      p === '/web' ||
+      p.startsWith('/web/')
+    ) {
+      return `${baseScope} (Web版)`;
     }
     if (tab?.id) {
       try {
@@ -190,93 +221,94 @@ async function resolveTabScopeKey(tab) {
             Boolean(navigator.userAgentData?.mobile) ||
             /Mobile|Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
         });
-        return `${u.hostname} (${isMobile ? '手機版' : 'Web版'})`;
+        return `${baseScope} (${isMobile ? '手機版' : 'Web版'})`;
       } catch {}
     }
-    return u.hostname;
+    return baseScope;
   } catch {
     return null;
   }
 }
 
-function findImageById(gallery, activeImageId, currentImage, targetId) {
-  if (Array.isArray(gallery) && gallery.length > 0) {
-    if (targetId) {
-      const found = gallery.find((img) => img.id === targetId);
-      if (found?.dataUrl) return found;
-    }
-    if (activeImageId) {
-      const active = gallery.find((img) => img.id === activeImageId);
-      if (active?.dataUrl) return active;
-    }
-    if (gallery[0]?.dataUrl) return gallery[0];
-  }
-  return currentImage?.dataUrl ? currentImage : null;
-}
-
-async function ensureReplacerInjected(tabId) {
-  await chrome.scripting.executeScript({
-    target: { tabId, allFrames: true },
-    files: ['content/replacer.js']
-  });
-}
-
-async function applyAllSlotsForScope(tabId, scopeKey) {
+async function applyAllSlotsForScope(tabId, scopeKey, resetBeforeApply = false) {
+  const { galleryIndex, activeImageId } = await globalThis.WPImageDB.ensureGalleryMigrated();
   const {
-    imageGallery = [],
-    activeImageId = '',
-    currentImage = null,
     domainConfigs = {},
-    globalFitSettings = {}
-  } = await chrome.storage.local.get([
-    'imageGallery',
-    'activeImageId',
-    'currentImage',
-    'domainConfigs',
-    'globalFitSettings'
-  ]);
+    globalFitSettings = {},
+    pathScopedHosts = {}
+  } = await chrome.storage.local.get(['domainConfigs', 'globalFitSettings', 'pathScopedHosts']);
 
-  const uHostname = scopeKey.split(' ')[0];
-  const siteConfig = domainConfigs[scopeKey] || domainConfigs[uHostname];
-  if (!siteConfig?.autoApply) return;
+  const hostOnly = scopeKey.split(' ')[0].split('/')[0];
+  const fallbackDomainScope = scopeKey.replace(/\/[^ ]+/, '');
+  const siteConfig =
+    domainConfigs[scopeKey] ||
+    (!pathScopedHosts[hostOnly] ? domainConfigs[fallbackDomainScope] || domainConfigs[hostOnly] : null);
 
   await ensureReplacerInjected(tabId);
 
-  const slots = Array.isArray(siteConfig.slots) && siteConfig.slots.length > 0
-    ? siteConfig.slots
-    : [
-        {
-          slotId: 'slot-1',
-          boundImageId: siteConfig.boundImageId || activeImageId,
-          targetMode: siteConfig.targetMode || 'auto',
-          candidateIndex: Number.isInteger(siteConfig.candidateIndex) ? siteConfig.candidateIndex : 0,
-          keyword: siteConfig.keyword || '',
-          pickedSelector: siteConfig.pickedSelector || '',
-          fit: siteConfig.fit || globalFitSettings.fit || 'cover',
-          posY: siteConfig.posY ?? 0,
-          useFillColor: Boolean(siteConfig.useFillColor),
-          fillColor: siteConfig.fillColor || '#000000',
-          dimPercent: siteConfig.dimPercent ?? 0,
-          fixedAttachment: Boolean(siteConfig.fixedAttachment ?? globalFitSettings.fixedAttachment ?? false)
-        }
-      ];
+  if (resetBeforeApply) {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => globalThis.__WP_REPLACER_API__?.restoreAll()
+    });
+  }
+
+  if (!siteConfig?.autoApply) return;
+
+  const slots =
+    Array.isArray(siteConfig.slots) && siteConfig.slots.length > 0
+      ? siteConfig.slots
+      : [
+          {
+            slotId: 'slot-1',
+            enabled: true,
+            boundImageId: siteConfig.boundImageId || activeImageId,
+            targetMode: siteConfig.targetMode || 'auto',
+            candidateIndex: Number.isInteger(siteConfig.candidateIndex) ? siteConfig.candidateIndex : 0,
+            keyword: siteConfig.keyword || '',
+            pickedSelector: siteConfig.pickedSelector || '',
+            pickedPseudo: siteConfig.pickedPseudo || null,
+            fit: siteConfig.fit || globalFitSettings.fit || 'cover',
+            posX: siteConfig.posX ?? 50,
+            posY: siteConfig.posY ?? 0,
+            scalePercent: siteConfig.scalePercent || 100,
+            hideInnerText: Boolean(siteConfig.hideInnerText),
+            useFillColor: Boolean(siteConfig.useFillColor),
+            fillColor: siteConfig.fillColor || '#141821',
+            dimPercent: siteConfig.dimPercent ?? 0,
+            fixedAttachment: Boolean(siteConfig.fixedAttachment ?? globalFitSettings.fixedAttachment ?? false)
+          }
+        ];
 
   for (const slot of slots) {
-    const imgObj = findImageById(imageGallery, activeImageId, currentImage, slot.boundImageId || siteConfig.boundImageId);
+    if (slot.enabled === false) continue;
+    const imgObj = await globalThis.WPImageDB.resolveImageForSlot(
+      galleryIndex,
+      activeImageId,
+      slot.boundImageId || siteConfig.boundImageId
+    );
     if (!imgObj?.dataUrl) continue;
 
     const payload = {
       slotId: slot.slotId || 'slot-1',
       dataUrl: imgObj.dataUrl,
+      imgWidth: imgObj.width || 0,
+      imgHeight: imgObj.height || 0,
       targetMode: slot.targetMode || 'auto',
       candidateIndex: Number.isInteger(slot.candidateIndex) ? slot.candidateIndex : 0,
       keyword: slot.keyword || '',
       pickedSelector: slot.pickedSelector || '',
       pickedPseudo: slot.pickedPseudo || null,
+      matchSimilar: Boolean(slot.matchSimilar),
+      similarSelector: slot.similarSelector || '',
+      boxWidth: slot.boxWidth || 0,
+      boxHeight: slot.boxHeight || 0,
       fit: slot.fit || 'cover',
-      position: `center ${slot.posY ?? 0}%`,
+      position: `${slot.posX ?? 50}% ${slot.posY ?? 0}%`,
+      scalePercent: Number(slot.scalePercent) || 100,
+      hideInnerText: Boolean(slot.hideInnerText),
       useFillColor: Boolean(slot.useFillColor),
-      fillColor: slot.fillColor || imgObj.edgeColor || '#000000',
+      fillColor: slot.fillColor || imgObj.edgeColor || '#141821',
       dimPercent: Number(slot.dimPercent) || 0,
       fixedAttachment: Boolean(slot.fixedAttachment),
       keepObserving: true
@@ -290,11 +322,8 @@ async function applyAllSlotsForScope(tabId, scopeKey) {
   }
 }
 
-// 分頁載入監聽：
-// 1. 若為一鍵更新腳本喚醒的 ?wp_updated=1 訊號頁，自動導向本擴充功能專屬管理頁並自動執行重載升級！
-// 2. 一般目標網頁重新整理完成後，自動依該網域／視窗模式套用已綁定的多插槽背景
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if ( tab?.url && tab.url.includes('wallpaper-replacer-extension') && tab.url.includes('wp_updated=1')) {
+  if (tab?.url && tab.url.includes('wallpaper-replacer-extension') && tab.url.includes('wp_updated=1')) {
     const { lastAutoReloadAt = 0 } = await chrome.storage.local.get('lastAutoReloadAt');
     if (Date.now() - lastAutoReloadAt < 10000) return;
 
@@ -319,13 +348,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (!scopeKey) return;
 
   try {
-    await applyAllSlotsForScope(tabId, scopeKey);
-  } catch {
-    // 系統內部頁面安全略過
-  }
+    await applyAllSlotsForScope(tabId, scopeKey, false);
+  } catch {}
 });
 
-// 輔助將外部圖片 Blob 轉為 Data URL 存入候選清單
 async function blobToDataUrl(blob) {
   const buffer = await blob.arrayBuffer();
   const bytes = new Uint8Array(buffer);
@@ -338,7 +364,7 @@ async function blobToDataUrl(blob) {
   return `data:${mime};base64,${btoa(binary)}`;
 }
 
-// 右鍵選單動作處理（皆附帶網頁端 Toast 視覺通知，符合使用者即時回饋規範）
+// 右鍵選單動作處理（防盜鏈圖片同源擷取、精準特定區塊替換並同步插槽至側邊欄）
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!tab?.id || !tab.url || (!tab.url.startsWith('http://') && !tab.url.startsWith('https://'))) {
     return;
@@ -346,52 +372,70 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
   try {
     await ensureReplacerInjected(tab.id);
+    const targetFrameOption =
+      typeof info.frameId === 'number' ? { tabId: tab.id, frameIds: [info.frameId] } : { tabId: tab.id };
 
     if (info.menuItemId === MENU_RESTORE_ALL) {
       await chrome.scripting.executeScript({
         target: { tabId: tab.id, allFrames: true },
         func: () => {
+          globalThis.__WP_REPLACER_API__?.stopSplitCompare(false);
           globalThis.__WP_REPLACER_API__?.restoreAll();
-          globalThis.__WP_REPLACER_API__?.showToast('已還原此頁所有原始背景');
+          globalThis.__WP_REPLACER_API__?.showToast('已還原此頁所有原始畫面');
         }
       });
       return;
     }
 
     if (info.menuItemId === MENU_COLLECT_IMAGE && info.srcUrl) {
-      const resp = await fetch(info.srcUrl);
-      const blob = await resp.blob();
-      const dataUrl = await blobToDataUrl(blob);
-      const cleanName = info.srcUrl.split('?')[0].split('/').pop() || '網頁圖片';
-      const newItem = {
-        id: `img-${Date.now()}`,
-        name: cleanName.slice(0, 40),
-        size: blob.size,
-        width: 0,
-        height: 0,
-        edgeColor: '#1a1d24',
-        dataUrl
-      };
+      let dataUrl = '';
+      let fileName = info.srcUrl.split('?')[0].split('/').pop() || '網頁圖片.png';
 
-      const { imageGallery = [] } = await chrome.storage.local.get('imageGallery');
-      const updated = [newItem, ...imageGallery].slice(0, 8);
-      await chrome.storage.local.set({
-        imageGallery: updated,
-        activeImageId: newItem.id
+      // 1. 優先由網頁端同源環境（攜帶 Cookie / Referer 或 Canvas）擷取防盜鏈圖片
+      try {
+        const pageRes = await chrome.scripting.executeScript({
+          target: targetFrameOption,
+          func: (url) => globalThis.__WP_REPLACER_API__?.captureImageUrlAsDataUrl(url),
+          args: [info.srcUrl]
+        });
+        const captured = pageRes?.[0]?.result;
+        if (captured?.ok && captured.dataUrl) {
+          dataUrl = captured.dataUrl;
+          if (captured.fileName) fileName = captured.fileName;
+        }
+      } catch {}
+
+      // 2. 備援：背景直接抓取
+      if (!dataUrl) {
+        const resp = await fetch(info.srcUrl);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        dataUrl = await blobToDataUrl(blob);
+      }
+
+      const { entry } = await globalThis.WPImageDB.saveNewImageToGallery({
+        name: fileName.slice(0, 48),
+        dataUrl
       });
 
       await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        func: (name) => globalThis.__WP_REPLACER_API__?.showToast(`已收錄圖片至候選清單：${name}`),
-        args: [newItem.name]
+        func: (name, w, h) => {
+          const dim = w && h ? ` (${w}×${h})` : '';
+          globalThis.__WP_REPLACER_API__?.showToast(`已收錄至候選圖庫：${name}${dim}`);
+        },
+        args: [entry.name, entry.width, entry.height]
       });
       return;
     }
 
     if (info.menuItemId === MENU_REPLACE_HERE) {
-      const { imageGallery = [], activeImageId = '', currentImage = null } =
-        await chrome.storage.local.get(['imageGallery', 'activeImageId', 'currentImage']);
-      const imgObj = findImageById(imageGallery, activeImageId, currentImage, activeImageId);
+      const { galleryIndex, activeImageId } = await globalThis.WPImageDB.ensureGalleryMigrated();
+      const imgObj = await globalThis.WPImageDB.resolveImageForSlot(
+        galleryIndex,
+        activeImageId,
+        activeImageId
+      );
 
       if (!imgObj?.dataUrl) {
         await chrome.scripting.executeScript({
@@ -401,8 +445,6 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         return;
       }
 
-      const targetFrameOption =
-        typeof info.frameId === 'number' ? { tabId: tab.id, frameIds: [info.frameId] } : { tabId: tab.id };
       const menuInfo = {
         srcUrl: info.srcUrl || '',
         linkUrl: info.linkUrl || '',
@@ -423,20 +465,31 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
           const slots =
             Array.isArray(site.slots) && site.slots.length > 0
               ? [...site.slots]
-              : [{ slotId: 'slot-1', targetMode: 'auto', fit: 'cover', posY: 0 }];
+              : [{ slotId: 'slot-1', enabled: true, targetMode: 'auto', fit: 'cover', posX: 50, posY: 0 }];
 
           const existingIdx = slots.findIndex((s) => s.slotId === rep.slotId);
           const syncedSlot = {
             slotId: rep.slotId,
+            shortTitle: rep.shortTitle || '區塊',
+            enabled: true,
             boundImageId: imgObj.id || activeImageId,
             targetMode: 'picked',
             candidateIndex: 0,
             keyword: '',
             pickedSelector: rep.pickedSelector || '',
             pickedPseudo: rep.pickedPseudo || null,
+            similarSelector: rep.similarSelector || '',
+            similarCount: rep.similarCount || 1,
+            matchSimilar: false,
+            boxWidth: rep.boxWidth || 0,
+            boxHeight: rep.boxHeight || 0,
+            detectedUrl: rep.detectedUrl || '',
             pickedLabel: rep.pickedLabel || '',
             fit: rep.fit || 'cover',
+            posX: rep.posX ?? 50,
             posY: rep.posY ?? 50,
+            scalePercent: 100,
+            hideInnerText: false,
             useFillColor: false,
             fillColor: imgObj.edgeColor || '#141821',
             dimPercent: 0,
@@ -451,10 +504,6 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
             slots[slots.length - 1] = syncedSlot;
           }
 
-          slots.forEach((s, i) => {
-            s.title = `區塊 ${i + 1}`;
-          });
-
           domainConfigs[scopeKey] = {
             ...site,
             boundImageId: syncedSlot.boundImageId,
@@ -463,6 +512,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
             pickedPseudo: syncedSlot.pickedPseudo,
             pickedLabel: syncedSlot.pickedLabel,
             fit: syncedSlot.fit,
+            posX: syncedSlot.posX,
             posY: syncedSlot.posY,
             slots
           };
@@ -480,10 +530,17 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     }
   } catch (err) {
     console.error('右鍵選單操作失敗:', err);
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: (msg) => globalThis.__WP_REPLACER_API__?.showToast(`操作失敗：${msg}`, true),
+        args: [err?.message || String(err)]
+      });
+    } catch {}
   }
 });
 
-// 鍵盤快捷鍵處理（Alt+Shift+B 快速切換原圖對比、Alt+Shift+N 切換下一張候選背景圖）
+// 鍵盤快捷鍵處理（Alt+Shift+B 快速切換原圖對比、Alt+Shift+N 切換下一張候選圖）
 chrome.commands.onCommand.addListener(async (command) => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id || !tab.url || (!tab.url.startsWith('http://') && !tab.url.startsWith('https://'))) {
@@ -502,11 +559,8 @@ chrome.commands.onCommand.addListener(async (command) => {
     }
 
     if (command === 'cycle-gallery-image') {
-      const { imageGallery = [], activeImageId = '' } = await chrome.storage.local.get([
-        'imageGallery',
-        'activeImageId'
-      ]);
-      if (imageGallery.length === 0) {
+      const { galleryIndex, activeImageId } = await globalThis.WPImageDB.ensureGalleryMigrated();
+      if (galleryIndex.length === 0) {
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           func: () => globalThis.__WP_REPLACER_API__?.showToast('候選清單尚無圖片，請先開啟面板拖入圖片', true)
@@ -514,19 +568,22 @@ chrome.commands.onCommand.addListener(async (command) => {
         return;
       }
 
-      const curIdx = imageGallery.findIndex((x) => x.id === activeImageId);
-      const nextImg = imageGallery[(curIdx + 1) % imageGallery.length];
+      const curIdx = galleryIndex.findIndex((x) => x.id === activeImageId);
+      const nextMeta = galleryIndex[(curIdx + 1) % galleryIndex.length];
+      const nextDataUrl = await globalThis.WPImageDB.getFullImageDataUrl(nextMeta.id);
+      if (!nextDataUrl) return;
+
       await chrome.storage.local.set({
-        activeImageId: nextImg.id
+        activeImageId: nextMeta.id
       });
 
       const scopeKey = await resolveTabScopeKey(tab);
       if (scopeKey) {
         const { domainConfigs = {} } = await chrome.storage.local.get('domainConfigs');
         const site = domainConfigs[scopeKey] || {};
-        site.boundImageId = nextImg.id;
+        site.boundImageId = nextMeta.id;
         if (Array.isArray(site.slots) && site.slots[0]) {
-          site.slots[0].boundImageId = nextImg.id;
+          site.slots[0].boundImageId = nextMeta.id;
         }
         domainConfigs[scopeKey] = site;
         await chrome.storage.local.set({ domainConfigs });
@@ -537,7 +594,7 @@ chrome.commands.onCommand.addListener(async (command) => {
         func: (dataUrl, name) => {
           globalThis.__WP_REPLACER_API__?.swapActiveSlotImage(dataUrl, name);
         },
-        args: [nextImg.dataUrl, nextImg.name]
+        args: [nextDataUrl, nextMeta.name]
       });
     }
   } catch (err) {
@@ -545,7 +602,7 @@ chrome.commands.onCommand.addListener(async (command) => {
   }
 });
 
-// 接收網頁端點選區塊完成事件或側邊欄手動檢查更新請求
+// 接收網頁端點選區塊完成事件、SPA 路由切換事件或側邊欄檢查更新請求
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'CHECK_GITHUB_UPDATE') {
     (async () => {
@@ -563,6 +620,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } catch {}
       sendResponse({ ok: true });
       chrome.runtime.reload();
+    })();
+    return true;
+  }
+
+  if (message?.type === 'SPA_URL_CHANGED' && sender?.tab?.id) {
+    (async () => {
+      try {
+        const u = new URL(message.url || sender.tab.url);
+        const { pathScopedHosts = {} } = await chrome.storage.local.get('pathScopedHosts');
+        if (pathScopedHosts[u.hostname]) {
+          const newScope = await resolveTabScopeKey(sender.tab, message.url);
+          if (newScope) {
+            await applyAllSlotsForScope(sender.tab.id, newScope, true);
+          }
+        }
+        sendResponse({ ok: true });
+      } catch {
+        sendResponse({ ok: false });
+      }
     })();
     return true;
   }
@@ -586,33 +662,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (scopeKey) {
           const { domainConfigs = {} } = await chrome.storage.local.get('domainConfigs');
           const site = domainConfigs[scopeKey] || {};
-          const slots = Array.isArray(site.slots) && site.slots.length > 0
-            ? site.slots
-            : [{ slotId: 'slot-1', targetMode: 'picked' }];
+          const slots =
+            Array.isArray(site.slots) && site.slots.length > 0
+              ? site.slots
+              : [{ slotId: 'slot-1', enabled: true, targetMode: 'picked' }];
 
           const targetSlot = slots.find((s) => s.slotId === slotId);
+          const patch = {
+            targetMode: 'picked',
+            shortTitle: message.shortTitle || '區塊',
+            pickedSelector: message.selector || '',
+            pickedPseudo: message.pickedPseudo || null,
+            similarSelector: message.similarSelector || '',
+            similarCount: message.similarCount || 1,
+            boxWidth: message.boxWidth || 0,
+            boxHeight: message.boxHeight || 0,
+            detectedUrl: message.detectedUrl || '',
+            pickedLabel: message.label || ''
+          };
           if (targetSlot) {
-            targetSlot.targetMode = 'picked';
-            targetSlot.pickedSelector = message.selector || '';
-            targetSlot.pickedPseudo = message.pickedPseudo || null;
-            targetSlot.pickedLabel = message.label || '';
+            Object.assign(targetSlot, patch);
           } else {
-            slots.push({
-              slotId,
-              targetMode: 'picked',
-              pickedSelector: message.selector || '',
-              pickedPseudo: message.pickedPseudo || null,
-              pickedLabel: message.label || ''
-            });
+            slots.push({ slotId, enabled: true, ...patch });
           }
 
           domainConfigs[scopeKey] = {
             ...site,
             slots,
-            targetMode: 'picked',
-            pickedSelector: message.selector || '',
-            pickedPseudo: message.pickedPseudo || null,
-            pickedLabel: message.label || ''
+            ...patch
           };
           await chrome.storage.local.set({ domainConfigs });
         }
