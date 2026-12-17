@@ -1414,10 +1414,18 @@ function waitAnimationFrames(ms = 70) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function ensureTabActiveForCapture(tab) {
+  if (!tab.active) {
+    await chrome.tabs.update(tab.id, { active: true });
+    await waitAnimationFrames(70);
+  }
+}
+
 async function toggleInteractiveSplitCompare() {
   const tab = await getActiveHttpTab();
   if (!tab) return;
 
+  let switchedToOrig = false;
   try {
     await ensureContentScript(tab.id);
     if (isSplitActive) {
@@ -1433,6 +1441,7 @@ async function toggleInteractiveSplitCompare() {
 
     splitCompareBtn.disabled = true;
     showStatus('正在準備分割對比畫面...');
+    await ensureTabActiveForCapture(tab);
 
     await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
@@ -1441,6 +1450,7 @@ async function toggleInteractiveSplitCompare() {
         return globalThis.__WP_REPLACER_API__?.setCompareOriginal(true);
       }
     });
+    switchedToOrig = true;
     await waitAnimationFrames(85);
     const beforePng = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
 
@@ -1448,6 +1458,7 @@ async function toggleInteractiveSplitCompare() {
       target: { tabId: tab.id, allFrames: true },
       func: () => globalThis.__WP_REPLACER_API__?.setCompareOriginal(false)
     });
+    switchedToOrig = false;
     await waitAnimationFrames(55);
 
     await chrome.scripting.executeScript({
@@ -1460,6 +1471,17 @@ async function toggleInteractiveSplitCompare() {
     splitCompareBtn.classList.add('is-active');
     showStatus('已於網頁開啟分割對比線，可直接拖拉中間藍色圓鈕左右檢視（按 Esc 結束）');
   } catch (err) {
+    if (switchedToOrig) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id, allFrames: true },
+          func: () => {
+            globalThis.__WP_REPLACER_API__?.setCompareOriginal(false);
+            globalThis.__WP_REPLACER_API__?.setCleanCaptureMode(false);
+          }
+        });
+      } catch {}
+    }
     showStatus(`開啟分割對比失敗：${err?.message || err}`, true);
   } finally {
     splitCompareBtn.disabled = !isAppliedOnCurrentTab;
@@ -1485,9 +1507,11 @@ async function exportSideBySideComparison() {
   }
 
   sideBySideBtn.disabled = true;
+  let switchedToOrig = false;
   try {
     showStatus('正在擷取改版前／後畫面並合成並排驗收圖...');
     await ensureContentScript(tab.id);
+    await ensureTabActiveForCapture(tab);
 
     // 1. 隱藏頁面上所有懸浮線與提示，先拍「原始畫面」
     await chrome.scripting.executeScript({
@@ -1497,6 +1521,7 @@ async function exportSideBySideComparison() {
         return globalThis.__WP_REPLACER_API__?.setCompareOriginal(true);
       }
     });
+    switchedToOrig = true;
     await waitAnimationFrames(95);
     const beforePng = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
 
@@ -1505,6 +1530,7 @@ async function exportSideBySideComparison() {
       target: { tabId: tab.id, allFrames: true },
       func: () => globalThis.__WP_REPLACER_API__?.setCompareOriginal(false)
     });
+    switchedToOrig = false;
     await waitAnimationFrames(85);
     const afterPng = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
 
@@ -1580,6 +1606,17 @@ async function exportSideBySideComparison() {
         : '已下載「改版前／後並排驗收圖」！'
     );
   } catch (err) {
+    if (switchedToOrig) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id, allFrames: true },
+          func: () => {
+            globalThis.__WP_REPLACER_API__?.setCompareOriginal(false);
+            globalThis.__WP_REPLACER_API__?.setCleanCaptureMode(false);
+          }
+        });
+      } catch {}
+    }
     showStatus(`產生並排驗收圖失敗：${err?.message || err}`, true);
   } finally {
     sideBySideBtn.disabled = !isAppliedOnCurrentTab;
@@ -1594,6 +1631,7 @@ async function capturePreviewScreenshot(mode) {
   }
 
   try {
+    await ensureTabActiveForCapture(tab);
     const pngDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
     if (mode === 'copy') {
       const resp = await fetch(pngDataUrl);

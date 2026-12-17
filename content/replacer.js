@@ -2,7 +2,7 @@
 // Supports 2D X/Y offset, 50-200% zoom scale, hide inner text, batch similar-element replacement,
 // slot hover highlight, original asset extraction, interactive Before/After split slider, and 60fps cached picker.
 (() => {
-  const ENGINE_VERSION = 8;
+  const ENGINE_VERSION = 9;
   if (window.__WP_REPLACER_VERSION__ === ENGINE_VERSION && window.__WP_REPLACER_API__) {
     return;
   }
@@ -2761,6 +2761,8 @@
   }
 
   // --- 網頁內建「左右拖曳分割對比線（Before / After Split Slider）」與純淨截圖輔助 ---
+  const splitBlobState = { blobUrl: '' };
+
   function stopSplitCompare(notifyPanel = false) {
     const existing = document.getElementById(SPLIT_ROOT_ID);
     if (existing) {
@@ -2768,6 +2770,12 @@
         existing.__wpCleanup();
       }
       existing.remove();
+      if (splitBlobState.blobUrl) {
+        try {
+          URL.revokeObjectURL(splitBlobState.blobUrl);
+        } catch {}
+        splitBlobState.blobUrl = '';
+      }
       if (notifyPanel) {
         try {
           chrome.runtime.sendMessage({ type: 'SPLIT_COMPARE_CLOSED' });
@@ -2792,30 +2800,35 @@
     return { ok: true };
   }
 
-  function startSplitCompare(beforePngDataUrl) {
+  async function startSplitCompare(beforePngDataUrl) {
     if (window !== window.top || !beforePngDataUrl) return { ok: false };
     stopSplitCompare(false);
 
+    const safeBeforeUrl = await resolveBestImageUrl(beforePngDataUrl, splitBlobState);
     let splitPct = 50;
     const root = document.createElement('div');
     root.id = SPLIT_ROOT_ID;
     root.style.cssText = [
       'position: fixed !important',
-      'inset: 0 !important',
+      'top: 0 !important',
+      'left: 0 !important',
+      'width: 100vw !important',
+      'height: 100vh !important',
       'z-index: 2147483646 !important',
       'pointer-events: none !important',
       'user-select: none !important'
     ].join(';');
 
     const beforeImg = document.createElement('img');
-    beforeImg.src = beforePngDataUrl;
+    beforeImg.src = safeBeforeUrl;
     beforeImg.alt = '原始畫面';
     beforeImg.draggable = false;
     beforeImg.style.cssText = [
       'position: absolute !important',
-      'inset: 0 !important',
-      'width: 100% !important',
-      'height: 100% !important',
+      'top: 0 !important',
+      'left: 0 !important',
+      'width: 100vw !important',
+      'height: 100vh !important',
       'object-fit: fill !important',
       'pointer-events: none !important',
       'clip-path: inset(0 50% 0 0) !important'
