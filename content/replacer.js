@@ -1,8 +1,8 @@
-// Universal Web & Mobile Background & Element Replacer Engine v8 (v3.0.0)
+// Universal Web & Mobile Background & Element Replacer Engine v10 (v3.1.0)
 // Supports 2D X/Y offset, 50-200% zoom scale, hide inner text, batch similar-element replacement,
-// slot hover highlight, original asset extraction, interactive Before/After split slider, and 60fps cached picker.
+// global ref-counted original DOM backup, scroll-resilient Before/After split slider, and 60fps cached picker.
 (() => {
-  const ENGINE_VERSION = 9;
+  const ENGINE_VERSION = 10;
   if (window.__WP_REPLACER_VERSION__ === ENGINE_VERSION && window.__WP_REPLACER_API__) {
     return;
   }
@@ -44,9 +44,12 @@
     '-webkit-mask-image'
   ];
 
-  // 每個插槽獨立管理自己的備份與規則，支援同頁多區塊同時替換互不干擾
+  // 每個插槽獨立管理規則，並透過全域原始樣式備份表（含插槽引用計數）確保多插槽重疊時仍能 100% 還原最初畫面
   const slotStates = new Map();
-  const originalBgUrlMap = new WeakMap();
+  let originalBgUrlMap = new WeakMap();
+  let globalOriginalInlineMap = new WeakMap();
+  let globalOriginalHiddenMap = new WeakMap();
+  let globalOriginalImgMap = new WeakMap();
 
   let nextTargetUid = 1;
   let domObserver = null;
@@ -77,9 +80,9 @@
       config: null,
       resolvedUrl: '',
       blobUrl: '',
-      imgBackups: new Map(),
-      inlineBackups: new Map(),
-      hiddenBackups: new Map(),
+      imgElements: new Set(),
+      inlineElements: new Set(),
+      hiddenElements: new Set(),
       backdrops: new Set(),
       cssRules: []
     };
@@ -337,7 +340,8 @@
   }
 
   function applyInlineBgToSlot(slotState, el, imageUrl, opts) {
-    if (!slotState.inlineBackups.has(el)) {
+    let rec = globalOriginalInlineMap.get(el);
+    if (!rec || rec.slots.size === 0) {
       const saved = {};
       for (const prop of INLINE_BG_PROPS) {
         saved[prop] = {
@@ -345,8 +349,11 @@
           priority: el.style.getPropertyPriority(prop)
         };
       }
-      slotState.inlineBackups.set(el, saved);
+      rec = { saved, slots: new Set() };
+      globalOriginalInlineMap.set(el, rec);
     }
+    rec.slots.add(slotState.slotId);
+    slotState.inlineElements.add(el);
 
     const r = el.getBoundingClientRect();
     const effectiveSize = computeEffectiveBgSize(
@@ -379,15 +386,25 @@
   }
 
   function hideDecorativeInSlot(slotState, el, hideDisplay = false) {
-    if (!el || slotState.hiddenBackups.has(el)) return;
-    slotState.hiddenBackups.set(el, {
-      opacityVal: el.style.getPropertyValue('opacity'),
-      opacityPri: el.style.getPropertyPriority('opacity'),
-      visVal: el.style.getPropertyValue('visibility'),
-      visPri: el.style.getPropertyPriority('visibility'),
-      displayVal: el.style.getPropertyValue('display'),
-      displayPri: el.style.getPropertyPriority('display')
-    });
+    if (!el || slotState.hiddenElements.has(el)) return;
+    let rec = globalOriginalHiddenMap.get(el);
+    if (!rec || rec.slots.size === 0) {
+      rec = {
+        saved: {
+          opacityVal: el.style.getPropertyValue('opacity'),
+          opacityPri: el.style.getPropertyPriority('opacity'),
+          visVal: el.style.getPropertyValue('visibility'),
+          visPri: el.style.getPropertyPriority('visibility'),
+          displayVal: el.style.getPropertyValue('display'),
+          displayPri: el.style.getPropertyPriority('display')
+        },
+        slots: new Set()
+      };
+      globalOriginalHiddenMap.set(el, rec);
+    }
+    rec.slots.add(slotState.slotId);
+    slotState.hiddenElements.add(el);
+
     if (hideDisplay) {
       el.style.setProperty('display', 'none', 'important');
     } else {
@@ -398,7 +415,8 @@
 
   function applyImgToSlot(slotState, img, imageUrl, opts) {
     getRememberedImgUrl(img);
-    if (!slotState.imgBackups.has(img)) {
+    let rec = globalOriginalImgMap.get(img);
+    if (!rec || rec.slots.size === 0) {
       const rect = img.getBoundingClientRect();
       const pictureSources = [];
       if (img.parentElement?.tagName === 'PICTURE') {
@@ -410,30 +428,36 @@
           });
         });
       }
-      slotState.imgBackups.set(img, {
-        origRectWidth: rect.width,
-        origRectHeight: rect.height,
-        hasSrc: img.hasAttribute('src'),
-        src: img.getAttribute('src'),
-        hasSrcset: img.hasAttribute('srcset'),
-        srcset: img.getAttribute('srcset'),
-        widthVal: img.style.getPropertyValue('width'),
-        widthPri: img.style.getPropertyPriority('width'),
-        heightVal: img.style.getPropertyValue('height'),
-        heightPri: img.style.getPropertyPriority('height'),
-        objectFit: img.style.getPropertyValue('object-fit'),
-        objectFitPri: img.style.getPropertyPriority('object-fit'),
-        objectPosition: img.style.getPropertyValue('object-position'),
-        objectPositionPri: img.style.getPropertyPriority('object-position'),
-        bgColor: img.style.getPropertyValue('background-color'),
-        bgColorPri: img.style.getPropertyPriority('background-color'),
-        filter: img.style.getPropertyValue('filter'),
-        filterPri: img.style.getPropertyPriority('filter'),
-        pictureSources
-      });
+      rec = {
+        backup: {
+          origRectWidth: rect.width,
+          origRectHeight: rect.height,
+          hasSrc: img.hasAttribute('src'),
+          src: img.getAttribute('src'),
+          hasSrcset: img.hasAttribute('srcset'),
+          srcset: img.getAttribute('srcset'),
+          widthVal: img.style.getPropertyValue('width'),
+          widthPri: img.style.getPropertyPriority('width'),
+          heightVal: img.style.getPropertyValue('height'),
+          heightPri: img.style.getPropertyPriority('height'),
+          objectFit: img.style.getPropertyValue('object-fit'),
+          objectFitPri: img.style.getPropertyPriority('object-fit'),
+          objectPosition: img.style.getPropertyValue('object-position'),
+          objectPositionPri: img.style.getPropertyPriority('object-position'),
+          bgColor: img.style.getPropertyValue('background-color'),
+          bgColorPri: img.style.getPropertyPriority('background-color'),
+          filter: img.style.getPropertyValue('filter'),
+          filterPri: img.style.getPropertyPriority('filter'),
+          pictureSources
+        },
+        slots: new Set()
+      };
+      globalOriginalImgMap.set(img, rec);
     }
+    rec.slots.add(slotState.slotId);
+    slotState.imgElements.add(img);
 
-    const backup = slotState.imgBackups.get(img);
+    const backup = rec.backup;
     const vw = Math.max(1, window.innerWidth);
     const vh = Math.max(1, window.innerHeight);
     if (
@@ -456,8 +480,13 @@
       if (img.src !== TRANSPARENT_1X1_GIF) {
         img.src = TRANSPARENT_1X1_GIF;
       }
+      // 縮放模式下壓暗效果已由 applyInlineBgToSlot 內建 linear-gradient 處理，此處還原網站原有行內 filter 避免雙重壓暗或誤刪原濾鏡
       applyInlineBgToSlot(slotState, img, imageUrl, opts);
-      img.style.removeProperty('filter');
+      if (backup.filter) {
+        img.style.setProperty('filter', backup.filter, backup.filterPri);
+      } else {
+        img.style.removeProperty('filter');
+      }
       return;
     }
 
@@ -655,68 +684,95 @@
 }${svgHideChildrenRule}${clearPseudoSkinRule}${hideInnerTextRule}`;
   }
 
-  // 僅還原特定插槽在 DOM 上的修改（保留還是清除該插槽紀錄由 deleteRecord 決定）
+  // 僅還原特定插槽在 DOM 上的修改，若該元素不再被任何其他插槽引用才恢復真正原始樣式
   function revertSlotDomEffects(slotState, revokeBlob = false) {
+    const survivingSlotIds = new Set();
     slotState.cssRules = [];
 
-    for (const [el, saved] of slotState.inlineBackups.entries()) {
-      for (const prop of INLINE_BG_PROPS) {
-        const item = saved[prop];
-        if (item?.value) el.style.setProperty(prop, item.value, item.priority);
-        else el.style.removeProperty(prop);
+    for (const el of slotState.inlineElements) {
+      const rec = globalOriginalInlineMap.get(el);
+      if (!rec) continue;
+      rec.slots.delete(slotState.slotId);
+      if (rec.slots.size === 0) {
+        for (const prop of INLINE_BG_PROPS) {
+          const item = rec.saved[prop];
+          if (item?.value) el.style.setProperty(prop, item.value, item.priority);
+          else el.style.removeProperty(prop);
+        }
+        globalOriginalInlineMap.delete(el);
+      } else {
+        for (const sid of rec.slots) survivingSlotIds.add(sid);
       }
     }
-    slotState.inlineBackups.clear();
+    slotState.inlineElements.clear();
 
-    for (const [el, saved] of slotState.hiddenBackups.entries()) {
-      if (saved.opacityVal) el.style.setProperty('opacity', saved.opacityVal, saved.opacityPri);
-      else el.style.removeProperty('opacity');
-      if (saved.visVal) el.style.setProperty('visibility', saved.visVal, saved.visPri);
-      else el.style.removeProperty('visibility');
-      if (saved.displayVal) el.style.setProperty('display', saved.displayVal, saved.displayPri);
-      else el.style.removeProperty('display');
+    for (const el of slotState.hiddenElements) {
+      const rec = globalOriginalHiddenMap.get(el);
+      if (!rec) continue;
+      rec.slots.delete(slotState.slotId);
+      if (rec.slots.size === 0) {
+        const saved = rec.saved;
+        if (saved.opacityVal) el.style.setProperty('opacity', saved.opacityVal, saved.opacityPri);
+        else el.style.removeProperty('opacity');
+        if (saved.visVal) el.style.setProperty('visibility', saved.visVal, saved.visPri);
+        else el.style.removeProperty('visibility');
+        if (saved.displayVal) el.style.setProperty('display', saved.displayVal, saved.displayPri);
+        else el.style.removeProperty('display');
+        globalOriginalHiddenMap.delete(el);
+      } else {
+        for (const sid of rec.slots) survivingSlotIds.add(sid);
+      }
     }
-    slotState.hiddenBackups.clear();
+    slotState.hiddenElements.clear();
 
     for (const backdrop of slotState.backdrops) {
       backdrop.remove();
     }
     slotState.backdrops.clear();
 
-    for (const [img, backup] of slotState.imgBackups.entries()) {
-      if (backup.hasSrc) img.setAttribute('src', backup.src ?? '');
-      else img.removeAttribute('src');
+    for (const img of slotState.imgElements) {
+      const rec = globalOriginalImgMap.get(img);
+      if (!rec) continue;
+      rec.slots.delete(slotState.slotId);
+      if (rec.slots.size === 0) {
+        const backup = rec.backup;
+        if (backup.hasSrc) img.setAttribute('src', backup.src ?? '');
+        else img.removeAttribute('src');
 
-      if (backup.hasSrcset) img.setAttribute('srcset', backup.srcset ?? '');
-      else img.removeAttribute('srcset');
+        if (backup.hasSrcset) img.setAttribute('srcset', backup.srcset ?? '');
+        else img.removeAttribute('srcset');
 
-      if (backup.widthVal) img.style.setProperty('width', backup.widthVal, backup.widthPri);
-      else img.style.removeProperty('width');
+        if (backup.widthVal) img.style.setProperty('width', backup.widthVal, backup.widthPri);
+        else img.style.removeProperty('width');
 
-      if (backup.heightVal) img.style.setProperty('height', backup.heightVal, backup.heightPri);
-      else img.style.removeProperty('height');
+        if (backup.heightVal) img.style.setProperty('height', backup.heightVal, backup.heightPri);
+        else img.style.removeProperty('height');
 
-      if (backup.objectFit) img.style.setProperty('object-fit', backup.objectFit, backup.objectFitPri);
-      else img.style.removeProperty('object-fit');
+        if (backup.objectFit) img.style.setProperty('object-fit', backup.objectFit, backup.objectFitPri);
+        else img.style.removeProperty('object-fit');
 
-      if (backup.objectPosition) {
-        img.style.setProperty('object-position', backup.objectPosition, backup.objectPositionPri);
+        if (backup.objectPosition) {
+          img.style.setProperty('object-position', backup.objectPosition, backup.objectPositionPri);
+        } else {
+          img.style.removeProperty('object-position');
+        }
+
+        if (backup.bgColor) img.style.setProperty('background-color', backup.bgColor, backup.bgColorPri);
+        else img.style.removeProperty('background-color');
+
+        if (backup.filter) img.style.setProperty('filter', backup.filter, backup.filterPri);
+        else img.style.removeProperty('filter');
+
+        backup.pictureSources.forEach(({ el, hasSrcset, srcset }) => {
+          if (hasSrcset) el.setAttribute('srcset', srcset ?? '');
+          else el.removeAttribute('srcset');
+        });
+        globalOriginalImgMap.delete(img);
       } else {
-        img.style.removeProperty('object-position');
+        for (const sid of rec.slots) survivingSlotIds.add(sid);
       }
-
-      if (backup.bgColor) img.style.setProperty('background-color', backup.bgColor, backup.bgColorPri);
-      else img.style.removeProperty('background-color');
-
-      if (backup.filter) img.style.setProperty('filter', backup.filter, backup.filterPri);
-      else img.style.removeProperty('filter');
-
-      backup.pictureSources.forEach(({ el, hasSrcset, srcset }) => {
-        if (hasSrcset) el.setAttribute('srcset', srcset ?? '');
-        else el.removeAttribute('srcset');
-      });
     }
-    slotState.imgBackups.clear();
+    slotState.imgElements.clear();
 
     if (revokeBlob && slotState.blobUrl) {
       try {
@@ -724,20 +780,35 @@
       } catch {}
       slotState.blobUrl = '';
     }
+    return survivingSlotIds;
   }
 
-  function restoreSingleSlot(slotId) {
+  async function restoreSingleSlot(slotId) {
     const st = slotStates.get(slotId);
-    if (!st) return { ok: true };
+    document.querySelectorAll(`[data-wp-picked-slot="${CSS.escape(String(slotId))}"]`).forEach((el) => {
+      delete el.dataset.wpPickedSlot;
+    });
+    if (!st) return { ok: true, remainingSlots: slotStates.size };
+
+    let survivors = new Set();
     isApplyingInternal = true;
     try {
-      revertSlotDomEffects(st, true);
+      survivors = revertSlotDomEffects(st, true);
       slotStates.delete(slotId);
       rebuildCombinedStyleTag();
     } finally {
       isApplyingInternal = false;
     }
-    return { ok: true };
+
+    if (!isComparingOriginal && survivors.size > 0) {
+      for (const sid of survivors) {
+        const surv = slotStates.get(sid);
+        if (surv?.config) {
+          await applyWallpaper({ ...surv.config, _skipSurvivorRefresh: true });
+        }
+      }
+    }
+    return { ok: true, remainingSlots: slotStates.size };
   }
 
   function restoreAllChanges(stopObserver = true) {
@@ -756,13 +827,32 @@
       const tag = document.getElementById(STYLE_TAG_ID);
       if (tag) tag.remove();
 
-      document.querySelectorAll('[data-wp-target-id]').forEach((el) => {
-        delete el.dataset.wpTargetId;
-      });
+      document
+        .querySelectorAll('[data-wp-target-id], [data-wp-orig-url], [data-wp-picked-slot]')
+        .forEach((el) => {
+          delete el.dataset.wpTargetId;
+          delete el.dataset.wpOrigUrl;
+          delete el.dataset.wpPickedSlot;
+        });
+
+      originalBgUrlMap = new WeakMap();
+      globalOriginalInlineMap = new WeakMap();
+      globalOriginalHiddenMap = new WeakMap();
+      globalOriginalImgMap = new WeakMap();
     } finally {
       isApplyingInternal = false;
     }
     return { ok: true };
+  }
+
+  function getStatus() {
+    return {
+      ok: true,
+      activeSlotCount: slotStates.size,
+      activeSlotIds: Array.from(slotStates.keys()),
+      isComparingOriginal,
+      isSplitActive: isSplitCompareActive()
+    };
   }
 
   // 按住對比原圖／快捷鍵切換對比（暫時撤銷所有插槽視覺並於放開時秒速套回）
@@ -796,6 +886,9 @@
       return;
     }
     const nextFlag = !isComparingOriginal;
+    if (isSplitCompareActive()) {
+      setCleanCaptureMode(nextFlag);
+    }
     await setCompareOriginal(nextFlag);
     showToast(nextFlag ? '對比模式：目前顯示「原始背景」' : '已切回「替換後新背景」');
   }
@@ -1681,12 +1774,23 @@
     isApplyingInternal = true;
     try {
       let slotState = slotStates.get(slotId);
+      let prevSurvivors = new Set();
       if (!slotState) {
         slotState = createEmptySlotState(slotId);
         slotStates.set(slotId, slotState);
       } else {
-        revertSlotDomEffects(slotState, false);
+        prevSurvivors = revertSlotDomEffects(slotState, false);
         rebuildCombinedStyleTag();
+      }
+
+      if (!config?._skipSurvivorRefresh && prevSurvivors.size > 0) {
+        for (const sid of prevSurvivors) {
+          if (sid === slotId) continue;
+          const surv = slotStates.get(sid);
+          if (surv?.config) {
+            await applyWallpaper({ ...surv.config, _skipSurvivorRefresh: true });
+          }
+        }
       }
 
       let targets = [];
@@ -1802,6 +1906,7 @@
 
       const savedCfg = { ...config, candidateIndex: usedCandidateIndex };
       delete savedCfg.directElement;
+      delete savedCfg._skipSurvivorRefresh;
       slotState.config = savedCfg;
 
       setupDomObserver(true, keepObserving);
@@ -2101,16 +2206,39 @@
     const pseudoSuffix = pickedPseudo ? `-${pickedPseudo.replace(/:/g, '')}` : '';
 
     // 若頁面尚未套用任何區塊，直接同步至區塊 1；若已有背景或其他區塊，自動建立獨立插槽互不覆蓋
+    const maxSlots = Number(menuInfo?.maxSlots) || 8;
+    const existingSlotIds = Array.isArray(menuInfo?.existingSlotIds) ? menuInfo.existingSlotIds : [];
     let slotId = `slot-ctx-${uid}${pseudoSuffix}`;
-    if (slotStates.size === 0) {
-      slotId = 'slot-1';
+    let matchedExisting = false;
+
+    if (slotStates.size === 0 && existingSlotIds.length <= 1) {
+      slotId = existingSlotIds[0] || 'slot-1';
+      matchedExisting = true;
     } else {
       for (const [existingId, st] of slotStates.entries()) {
         const existingEl = document.querySelector(`[data-wp-picked-slot="${CSS.escape(existingId)}"]`);
         if (existingEl === chosen && (st.config?.pickedPseudo || null) === pickedPseudo) {
           slotId = existingId;
+          matchedExisting = true;
           break;
         }
+      }
+      if (!matchedExisting && existingSlotIds.includes(slotId)) {
+        matchedExisting = true;
+      }
+    }
+
+    // 若已達 8 個插槽上限，新增第 9 個前先在 DOM 還原被淘汰的最後一格，避免殘留無法控制的孤兒區塊
+    let evictedSlotId = '';
+    const knownSlotsSet = new Set([...existingSlotIds, ...slotStates.keys()]);
+    if (!matchedExisting && !knownSlotsSet.has(slotId) && knownSlotsSet.size >= maxSlots) {
+      evictedSlotId =
+        menuInfo?.evictSlotId ||
+        existingSlotIds[existingSlotIds.length - 1] ||
+        Array.from(slotStates.keys()).pop() ||
+        '';
+      if (evictedSlotId) {
+        await restoreSingleSlot(evictedSlotId);
       }
     }
 
@@ -2133,6 +2261,8 @@
     const res = await applyWallpaper({
       slotId,
       dataUrl,
+      imgWidth: Number(menuInfo?.imgWidth) || 0,
+      imgHeight: Number(menuInfo?.imgHeight) || 0,
       targetMode: 'picked',
       pickedSelector: selector,
       pickedPseudo,
@@ -2141,7 +2271,8 @@
       boxHeight: Math.round(dispRect.height),
       directElement: chosen,
       fit: chosenFit,
-      position: `50% ${recommendedPosY}%`
+      position: `50% ${recommendedPosY}%`,
+      keepObserving: Boolean(menuInfo?.keepObserving)
     });
 
     if (res.ok) {
@@ -2153,6 +2284,7 @@
       return {
         ...res,
         slotId,
+        evictedSlotId,
         shortTitle,
         pickedSelector: selector,
         pickedPseudo,
@@ -2172,15 +2304,29 @@
     return res;
   }
 
-  async function swapActiveSlotImage(dataUrl, name) {
-    const slotsArr = Array.from(slotStates.values());
-    const latestSlot = slotsArr[slotsArr.length - 1];
-    if (latestSlot?.config) {
-      const res = await applyWallpaper({ ...latestSlot.config, dataUrl });
+  async function swapActiveSlotImage(dataUrl, name, targetSlotId = '', imgWidth = 0, imgHeight = 0) {
+    const preferredState =
+      (targetSlotId && slotStates.get(targetSlotId)) ||
+      slotStates.get('slot-1') ||
+      Array.from(slotStates.values())[0];
+
+    if (preferredState?.config) {
+      const res = await applyWallpaper({
+        ...preferredState.config,
+        dataUrl,
+        imgWidth: Number(imgWidth) || preferredState.config.imgWidth || 0,
+        imgHeight: Number(imgHeight) || preferredState.config.imgHeight || 0
+      });
       if (res.ok) showToast(`已切換候選圖：${name}`);
       return res;
     }
-    const res = await applyWallpaper({ slotId: 'slot-1', dataUrl, targetMode: 'auto' });
+    const res = await applyWallpaper({
+      slotId: targetSlotId || 'slot-1',
+      dataUrl,
+      imgWidth: Number(imgWidth) || 0,
+      imgHeight: Number(imgHeight) || 0,
+      targetMode: 'auto'
+    });
     if (res.ok) showToast(`已套用候選圖：${name}`);
     return res;
   }
@@ -2200,7 +2346,7 @@
       for (const m of mutations) {
         if (m.type === 'attributes') {
           const t = m.target;
-          const trackedImg = Array.from(slotStates.values()).some((st) => st.imgBackups.has(t));
+          const trackedImg = Array.from(slotStates.values()).some((st) => st.imgElements.has(t));
           if (t?.dataset?.wpTargetId || trackedImg) {
             needsReapply = true;
             break;
@@ -2208,7 +2354,7 @@
         } else if (guardNavigation && m.type === 'childList' && m.addedNodes.length > 0) {
           const anyTagged = Boolean(document.querySelector('[data-wp-target-id]'));
           const anyImg = Array.from(slotStates.values()).some((st) =>
-            Array.from(st.imgBackups.keys()).some((i) => i.isConnected)
+            Array.from(st.imgElements.values()).some((i) => i.isConnected)
           );
           if (!anyTagged && !anyImg) {
             needsReapply = true;
@@ -2699,10 +2845,13 @@
         canvas.height = img.naturalHeight;
         canvas.getContext('2d').drawImage(img, 0, 0);
         const dataUrl = canvas.toDataURL('image/png');
+        const pngFileName = /\.png$/i.test(cleanName)
+          ? cleanName
+          : `${cleanName.replace(/\.(webp|jpe?g|avif|gif|bmp|svg|ico)$/i, '') || '網頁原圖'}.png`;
         return {
           ok: true,
           dataUrl,
-          fileName: cleanName,
+          fileName: pngFileName,
           naturalWidth: img.naturalWidth,
           naturalHeight: img.naturalHeight,
           rawUrl: absUrl
@@ -2979,8 +3128,63 @@
     };
     window.addEventListener('keydown', onEsc, true);
 
+    // 監聽頁面捲動與視窗縮放：捲動期間暫時隱藏左側舊截圖避免錯位，停止後自動向背景重新擷取對齊原圖
+    let snapScrollX = window.scrollX;
+    let snapScrollY = window.scrollY;
+    let snapVw = window.innerWidth;
+    let snapVh = window.innerHeight;
+    let realignTimer = null;
+    let isRefreshingSplit = false;
+
+    const scheduleSplitRealign = () => {
+      if (isRefreshingSplit || root.style.display === 'none') return;
+      const moved =
+        Math.abs(window.scrollX - snapScrollX) > 2 ||
+        Math.abs(window.scrollY - snapScrollY) > 2 ||
+        Math.abs(window.innerWidth - snapVw) > 2 ||
+        Math.abs(window.innerHeight - snapVh) > 2;
+      if (!moved) return;
+
+      beforeImg.style.setProperty('opacity', '0', 'important');
+      leftBadge.textContent = '重新對齊原圖中...';
+      clearTimeout(realignTimer);
+      realignTimer = setTimeout(async () => {
+        if (!root.isConnected || isRefreshingSplit) return;
+        isRefreshingSplit = true;
+        try {
+          const res = await chrome.runtime.sendMessage({ type: 'REFRESH_SPLIT_BEFORE_SHOT' });
+          if (!root.isConnected) return;
+          if (res?.ok && res.beforePng) {
+            const nextSafeUrl = await resolveBestImageUrl(res.beforePng, splitBlobState);
+            beforeImg.src = nextSafeUrl;
+            snapScrollX = window.scrollX;
+            snapScrollY = window.scrollY;
+            snapVw = window.innerWidth;
+            snapVh = window.innerHeight;
+            beforeImg.style.setProperty('opacity', '1', 'important');
+            leftBadge.textContent = '原始畫面';
+          } else {
+            stopSplitCompare(true);
+            showToast('視窗捲動或尺寸已變動，已結束分割對比');
+          }
+        } catch {
+          if (root.isConnected) {
+            stopSplitCompare(true);
+          }
+        } finally {
+          isRefreshingSplit = false;
+        }
+      }, 240);
+    };
+
+    window.addEventListener('scroll', scheduleSplitRealign, { capture: true, passive: true });
+    window.addEventListener('resize', scheduleSplitRealign, { passive: true });
+
     root.__wpCleanup = () => {
+      clearTimeout(realignTimer);
       window.removeEventListener('keydown', onEsc, true);
+      window.removeEventListener('scroll', scheduleSplitRealign, { capture: true });
+      window.removeEventListener('resize', scheduleSplitRealign);
     };
 
     root.appendChild(beforeImg);
@@ -3209,6 +3413,7 @@
     restore: () => restoreAllChanges(true),
     restoreAll: () => restoreAllChanges(true),
     restoreSlot: restoreSingleSlot,
+    getStatus,
     setCompareOriginal,
     toggleCompareShortcut,
     startSplitCompare,

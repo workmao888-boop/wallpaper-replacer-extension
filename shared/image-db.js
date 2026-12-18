@@ -1,14 +1,58 @@
-// Shared IndexedDB High-Capacity Image Store (v3.0.0)
+// Shared IndexedDB High-Capacity Image Store (v3.1.0)
 // Shared across Side Panel and Manifest V3 Service Worker under the same extension origin.
-// Stores full-resolution image data URLs in IndexedDB while keeping chrome.storage.local lightweight.
+// Stores full-resolution image data URLs in IndexedDB with SHA-256 fingerprint deduplication and bounded LRU RAM cache.
 (() => {
   const DB_NAME = 'wp_image_gallery_v3';
   const DB_VERSION = 1;
   const STORE_NAME = 'images';
   const MAX_GALLERY_ITEMS = 24;
+  const MAX_LRU_CACHE_ITEMS = 6;
 
   const memoryDataUrlCache = new Map();
   let dbPromise = null;
+
+  function getCachedDataUrlLru(id) {
+    if (!memoryDataUrlCache.has(id)) return '';
+    const val = memoryDataUrlCache.get(id) || '';
+    memoryDataUrlCache.delete(id);
+    memoryDataUrlCache.set(id, val);
+    return val;
+  }
+
+  function setCachedDataUrlLru(id, dataUrl) {
+    if (!id || !dataUrl) return;
+    if (memoryDataUrlCache.has(id)) {
+      memoryDataUrlCache.delete(id);
+    }
+    memoryDataUrlCache.set(id, dataUrl);
+    while (memoryDataUrlCache.size > MAX_LRU_CACHE_ITEMS) {
+      const oldestKey = memoryDataUrlCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      memoryDataUrlCache.delete(oldestKey);
+    }
+  }
+
+  // 計算 DataURL 內容指紋（長度和 SHA-256 摘要），新增圖片去重時無需從 IndexedDB 載入全部原圖
+  async function computeDataUrlFingerprint(dataUrl) {
+    if (!dataUrl) return '';
+    const len = dataUrl.length;
+    try {
+      if (globalThis.crypto?.subtle) {
+        const bytes = new TextEncoder().encode(dataUrl);
+        const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+        const hashArr = new Uint8Array(digest);
+        let hex = '';
+        for (let i = 0; i < hashArr.length; i++) {
+          hex += hashArr[i].toString(16).padStart(2, '0');
+        }
+        return `sha256:${len}:${hex}`;
+      }
+    } catch {}
+    const head = dataUrl.slice(0, 96);
+    const mid = dataUrl.slice(Math.floor(len / 2), Math.floor(len / 2) + 96);
+    const tail = dataUrl.slice(Math.max(0, len - 96));
+    return `slice:${len}:${head}:${mid}:${tail}`;
+  }
 
   function openGalleryDb() {
     if (dbPromise) return dbPromise;
@@ -31,7 +75,7 @@
 
   async function putFullImage(id, dataUrl) {
     if (!id || !dataUrl) return;
-    memoryDataUrlCache.set(id, dataUrl);
+    setCachedDataUrlLru(id, dataUrl);
     const db = await openGalleryDb();
     await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
@@ -43,8 +87,9 @@
 
   async function getFullImageDataUrl(id) {
     if (!id) return '';
-    if (memoryDataUrlCache.has(id)) {
-      return memoryDataUrlCache.get(id) || '';
+    const cached = getCachedDataUrlLru(id);
+    if (cached) {
+      return cached;
     }
     try {
       const db = await openGalleryDb();
@@ -55,11 +100,7 @@
         req.onerror = () => resolve(null);
       });
       if (rec?.dataUrl) {
-        if (memoryDataUrlCache.size > 32) {
-          const oldestKey = memoryDataUrlCache.keys().next().value;
-          memoryDataUrlCache.delete(oldestKey);
-        }
-        memoryDataUrlCache.set(id, rec.dataUrl);
+        setCachedDataUrlLru(id, rec.dataUrl);
         return rec.dataUrl;
       }
     } catch {}
@@ -203,6 +244,7 @@
     for (const item of legacyList.slice(0, MAX_GALLERY_ITEMS)) {
       if (!item?.dataUrl) continue;
       const id = item.id || `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const contentHash = await computeDataUrlFingerprint(item.dataUrl);
       await putFullImage(id, item.dataUrl);
       const meta = await analyzeAndCreateThumb(item.dataUrl);
       galleryIndex.push({
@@ -212,6 +254,7 @@
         width: item.width || meta.width,
         height: item.height || meta.height,
         edgeColor: item.edgeColor || meta.edgeColor || '#141821',
+        contentHash,
         thumbDataUrl: meta.thumbDataUrl
       });
     }
@@ -228,11 +271,22 @@
 
   async function saveNewImageToGallery({ name, size, dataUrl, id: explicitId }) {
     const { galleryIndex: existingIndex } = await ensureGalleryMigrated();
+    const incomingHash = await computeDataUrlFingerprint(dataUrl);
 
-    // 若與現有候選圖內容完全相同則重用並移至最前
+    // 優先以輕量 SHA-256 內容指紋在記憶體中毫秒級比對去重（舊項目若無指紋則補齊一次後永久免讀原圖）
     for (const item of existingIndex) {
-      const existingDataUrl = await getFullImageDataUrl(item.id);
-      if (existingDataUrl && existingDataUrl === dataUrl) {
+      let isSame = false;
+      if (item.contentHash) {
+        isSame = item.contentHash === incomingHash;
+      } else {
+        const existingDataUrl = await getFullImageDataUrl(item.id);
+        if (existingDataUrl) {
+          item.contentHash = await computeDataUrlFingerprint(existingDataUrl);
+          isSame = item.contentHash === incomingHash;
+        }
+      }
+
+      if (isSame) {
         const reordered = [item, ...existingIndex.filter((x) => x.id !== item.id)];
         await chrome.storage.local.set({
           galleryIndex: reordered,
@@ -253,6 +307,7 @@
       width: meta.width,
       height: meta.height,
       edgeColor: meta.edgeColor,
+      contentHash: incomingHash,
       thumbDataUrl: meta.thumbDataUrl
     };
 
@@ -291,6 +346,7 @@
 
   globalThis.WPImageDB = {
     MAX_GALLERY_ITEMS,
+    computeDataUrlFingerprint,
     putFullImage,
     getFullImageDataUrl,
     deleteFullImage,

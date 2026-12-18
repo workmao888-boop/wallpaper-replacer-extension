@@ -1,5 +1,5 @@
-// Manifest V3 Service Worker v3.0.0 — IndexedDB image store, anti-hotlink image capture,
-// SPA route scope switching, instant GitHub API update checks, and right-click specific-block sync.
+// Manifest V3 Service Worker v3.1.0 — Single-writer storage sync, scroll-resilient split capture,
+// anti-hotlink image capture, SPA route scope switching, instant GitHub API update checks, and right-click block sync.
 
 importScripts('shared/image-db.js');
 
@@ -384,6 +384,12 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
           globalThis.__WP_REPLACER_API__?.showToast('已還原此頁所有原始畫面');
         }
       });
+      try {
+        await chrome.runtime.sendMessage({
+          type: 'CONTEXT_RESTORED_ALL',
+          tabId: tab.id
+        });
+      } catch {}
       return;
     }
 
@@ -445,10 +451,24 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         return;
       }
 
+      const scopeKey = await resolveTabScopeKey(tab);
+      const { domainConfigs = {} } = await chrome.storage.local.get('domainConfigs');
+      const site = (scopeKey && domainConfigs[scopeKey]) || {};
+      let slots =
+        Array.isArray(site.slots) && site.slots.length > 0
+          ? [...site.slots]
+          : [{ slotId: 'slot-1', enabled: true, targetMode: 'auto', fit: 'cover', posX: 50, posY: 0 }];
+
       const menuInfo = {
         srcUrl: info.srcUrl || '',
         linkUrl: info.linkUrl || '',
-        mediaType: info.mediaType || ''
+        mediaType: info.mediaType || '',
+        imgWidth: imgObj.width || 0,
+        imgHeight: imgObj.height || 0,
+        keepObserving: Boolean(site.autoApply),
+        existingSlotIds: slots.map((s) => s.slotId),
+        maxSlots: 8,
+        evictSlotId: slots.length >= 8 ? slots[slots.length - 1].slotId : ''
       };
       const execRes = await chrome.scripting.executeScript({
         target: targetFrameOption,
@@ -457,75 +477,70 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       });
 
       const rep = execRes?.[0]?.result;
-      if (rep?.ok && rep.slotId) {
-        const scopeKey = await resolveTabScopeKey(tab);
-        if (scopeKey) {
-          const { domainConfigs = {} } = await chrome.storage.local.get('domainConfigs');
-          const site = domainConfigs[scopeKey] || {};
-          const slots =
-            Array.isArray(site.slots) && site.slots.length > 0
-              ? [...site.slots]
-              : [{ slotId: 'slot-1', enabled: true, targetMode: 'auto', fit: 'cover', posX: 50, posY: 0 }];
-
-          const existingIdx = slots.findIndex((s) => s.slotId === rep.slotId);
-          const syncedSlot = {
-            slotId: rep.slotId,
-            shortTitle: rep.shortTitle || '區塊',
-            enabled: true,
-            boundImageId: imgObj.id || activeImageId,
-            targetMode: 'picked',
-            candidateIndex: 0,
-            keyword: '',
-            pickedSelector: rep.pickedSelector || '',
-            pickedPseudo: rep.pickedPseudo || null,
-            similarSelector: rep.similarSelector || '',
-            similarCount: rep.similarCount || 1,
-            matchSimilar: false,
-            boxWidth: rep.boxWidth || 0,
-            boxHeight: rep.boxHeight || 0,
-            detectedUrl: rep.detectedUrl || '',
-            pickedLabel: rep.pickedLabel || '',
-            fit: rep.fit || 'cover',
-            posX: rep.posX ?? 50,
-            posY: rep.posY ?? 50,
-            scalePercent: 100,
-            hideInnerText: false,
-            useFillColor: false,
-            fillColor: imgObj.edgeColor || '#141821',
-            dimPercent: 0,
-            fixedAttachment: false
-          };
-
-          if (existingIdx >= 0) {
-            slots[existingIdx] = { ...slots[existingIdx], ...syncedSlot };
-          } else if (slots.length < 8) {
-            slots.push(syncedSlot);
-          } else {
-            slots[slots.length - 1] = syncedSlot;
-          }
-
-          domainConfigs[scopeKey] = {
-            ...site,
-            boundImageId: syncedSlot.boundImageId,
-            targetMode: 'picked',
-            pickedSelector: syncedSlot.pickedSelector,
-            pickedPseudo: syncedSlot.pickedPseudo,
-            pickedLabel: syncedSlot.pickedLabel,
-            fit: syncedSlot.fit,
-            posX: syncedSlot.posX,
-            posY: syncedSlot.posY,
-            slots
-          };
-          await chrome.storage.local.set({ domainConfigs });
-
-          try {
-            await chrome.runtime.sendMessage({
-              type: 'CONTEXT_SLOT_SYNCED',
-              scopeKey,
-              slotId: rep.slotId
-            });
-          } catch {}
+      if (rep?.ok && rep.slotId && scopeKey) {
+        if (rep.evictedSlotId && rep.evictedSlotId !== rep.slotId) {
+          slots = slots.filter((s) => s.slotId !== rep.evictedSlotId);
         }
+
+        const existingIdx = slots.findIndex((s) => s.slotId === rep.slotId);
+        const syncedSlot = {
+          slotId: rep.slotId,
+          shortTitle: rep.shortTitle || '區塊',
+          enabled: true,
+          boundImageId: imgObj.id || activeImageId,
+          targetMode: 'picked',
+          candidateIndex: 0,
+          keyword: '',
+          pickedSelector: rep.pickedSelector || '',
+          pickedPseudo: rep.pickedPseudo || null,
+          similarSelector: rep.similarSelector || '',
+          similarCount: rep.similarCount || 1,
+          matchSimilar: false,
+          boxWidth: rep.boxWidth || 0,
+          boxHeight: rep.boxHeight || 0,
+          detectedUrl: rep.detectedUrl || '',
+          pickedLabel: rep.pickedLabel || '',
+          fit: rep.fit || 'cover',
+          posX: rep.posX ?? 50,
+          posY: rep.posY ?? 50,
+          scalePercent: 100,
+          hideInnerText: false,
+          useFillColor: false,
+          fillColor: imgObj.edgeColor || '#141821',
+          dimPercent: 0,
+          fixedAttachment: false
+        };
+
+        if (existingIdx >= 0) {
+          slots[existingIdx] = { ...slots[existingIdx], ...syncedSlot };
+        } else if (slots.length < 8) {
+          slots.push(syncedSlot);
+        } else {
+          slots[slots.length - 1] = syncedSlot;
+        }
+
+        domainConfigs[scopeKey] = {
+          ...site,
+          activeSlotId: rep.slotId,
+          boundImageId: syncedSlot.boundImageId,
+          targetMode: 'picked',
+          pickedSelector: syncedSlot.pickedSelector,
+          pickedPseudo: syncedSlot.pickedPseudo,
+          pickedLabel: syncedSlot.pickedLabel,
+          fit: syncedSlot.fit,
+          posX: syncedSlot.posX,
+          posY: syncedSlot.posY,
+          slots
+        };
+        await chrome.storage.local.set({ domainConfigs });
+
+        try {
+          await chrome.runtime.sendMessage({
+            type: 'CONTEXT_SLOT_SYNCED',
+            scopeKey,
+            slotId: rep.slotId
+          });
+        } catch {}
       }
     }
   } catch (err) {
@@ -577,25 +592,62 @@ chrome.commands.onCommand.addListener(async (command) => {
         activeImageId: nextMeta.id
       });
 
+      const pageActiveSlotIds = [];
+      try {
+        const stRes = await chrome.scripting.executeScript({
+          target: { tabId: tab.id, allFrames: true },
+          func: () => globalThis.__WP_REPLACER_API__?.getStatus?.()
+        });
+        for (const item of stRes || []) {
+          if (Array.isArray(item?.result?.activeSlotIds)) {
+            for (const sid of item.result.activeSlotIds) {
+              if (!pageActiveSlotIds.includes(sid)) pageActiveSlotIds.push(sid);
+            }
+          }
+        }
+      } catch {}
+
+      let targetSlotId = 'slot-1';
       const scopeKey = await resolveTabScopeKey(tab);
       if (scopeKey) {
         const { domainConfigs = {} } = await chrome.storage.local.get('domainConfigs');
         const site = domainConfigs[scopeKey] || {};
+        const preferredId =
+          site.activeSlotId || (Array.isArray(site.slots) && site.slots[0]?.slotId) || 'slot-1';
+        targetSlotId =
+          pageActiveSlotIds.length > 0 && !pageActiveSlotIds.includes(preferredId)
+            ? pageActiveSlotIds[0]
+            : preferredId;
+
+        site.activeSlotId = targetSlotId;
         site.boundImageId = nextMeta.id;
-        if (Array.isArray(site.slots) && site.slots[0]) {
-          site.slots[0].boundImageId = nextMeta.id;
+        if (Array.isArray(site.slots) && site.slots.length > 0) {
+          const matched = site.slots.find((s) => s.slotId === targetSlotId) || site.slots[0];
+          matched.boundImageId = nextMeta.id;
+          targetSlotId = matched.slotId || targetSlotId;
         }
         domainConfigs[scopeKey] = site;
         await chrome.storage.local.set({ domainConfigs });
+      } else if (pageActiveSlotIds.length > 0) {
+        targetSlotId = pageActiveSlotIds[0];
       }
 
       await chrome.scripting.executeScript({
         target: { tabId: tab.id, allFrames: true },
-        func: (dataUrl, name) => {
-          globalThis.__WP_REPLACER_API__?.swapActiveSlotImage(dataUrl, name);
+        func: (dataUrl, name, sId, w, h) => {
+          globalThis.__WP_REPLACER_API__?.swapActiveSlotImage(dataUrl, name, sId, w, h);
         },
-        args: [nextDataUrl, nextMeta.name]
+        args: [nextDataUrl, nextMeta.name, targetSlotId, nextMeta.width || 0, nextMeta.height || 0]
       });
+
+      try {
+        await chrome.runtime.sendMessage({
+          type: 'ACTIVE_SLOT_IMAGE_CYCLED',
+          scopeKey,
+          slotId: targetSlotId,
+          imageId: nextMeta.id
+        });
+      } catch {}
     }
   } catch (err) {
     console.error('快捷鍵執行失敗:', err);
@@ -620,6 +672,58 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } catch {}
       sendResponse({ ok: true });
       chrome.runtime.reload();
+    })();
+    return true;
+  }
+
+  if (message?.type === 'REFRESH_SPLIT_BEFORE_SHOT' && sender?.tab?.id) {
+    (async () => {
+      const tabId = sender.tab.id;
+      const windowId = sender.tab.windowId;
+      const lockKey = `splitCaptureLock_${tabId}`;
+      const existingLock = await chrome.storage.session.get(lockKey);
+      if (existingLock[lockKey] && Date.now() - existingLock[lockKey] < 3000) {
+        sendResponse({ ok: false, busy: true });
+        return;
+      }
+      await chrome.storage.session.set({ [lockKey]: Date.now() });
+      let switchedToOrig = false;
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId, allFrames: true },
+          func: () => {
+            globalThis.__WP_REPLACER_API__?.setCleanCaptureMode(true);
+            return globalThis.__WP_REPLACER_API__?.setCompareOriginal(true);
+          }
+        });
+        switchedToOrig = true;
+        await new Promise((r) => setTimeout(r, 80));
+        const beforePng = await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
+        await chrome.scripting.executeScript({
+          target: { tabId, allFrames: true },
+          func: () => {
+            globalThis.__WP_REPLACER_API__?.setCompareOriginal(false);
+            globalThis.__WP_REPLACER_API__?.setCleanCaptureMode(false);
+          }
+        });
+        switchedToOrig = false;
+        sendResponse({ ok: true, beforePng });
+      } catch (err) {
+        if (switchedToOrig) {
+          try {
+            await chrome.scripting.executeScript({
+              target: { tabId, allFrames: true },
+              func: () => {
+                globalThis.__WP_REPLACER_API__?.setCompareOriginal(false);
+                globalThis.__WP_REPLACER_API__?.setCleanCaptureMode(false);
+              }
+            });
+          } catch {}
+        }
+        sendResponse({ ok: false, error: String(err) });
+      } finally {
+        await chrome.storage.session.remove(lockKey);
+      }
     })();
     return true;
   }
@@ -660,38 +764,90 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const scopeKey = message.scopeKey || (await resolveTabScopeKey(sender?.tab)) || message.hostname;
         const slotId = message.slotId || 'slot-1';
         if (scopeKey) {
-          const { domainConfigs = {} } = await chrome.storage.local.get('domainConfigs');
+          const [{ domainConfigs = {}, globalFitSettings = {} }, { activeImageId }] = await Promise.all([
+            chrome.storage.local.get(['domainConfigs', 'globalFitSettings']),
+            globalThis.WPImageDB.ensureGalleryMigrated()
+          ]);
           const site = domainConfigs[scopeKey] || {};
           const slots =
             Array.isArray(site.slots) && site.slots.length > 0
-              ? site.slots
-              : [{ slotId: 'slot-1', enabled: true, targetMode: 'picked' }];
+              ? [...site.slots]
+              : [
+                  {
+                    slotId: 'slot-1',
+                    enabled: true,
+                    boundImageId: site.boundImageId || activeImageId || '',
+                    targetMode: 'picked',
+                    fit: site.fit || globalFitSettings.fit || 'cover',
+                    posX: site.posX ?? 50,
+                    posY: site.posY ?? 50,
+                    scalePercent: site.scalePercent || 100,
+                    hideInnerText: Boolean(site.hideInnerText),
+                    useFillColor: Boolean(site.useFillColor),
+                    fillColor: site.fillColor || '#141821',
+                    dimPercent: site.dimPercent ?? 0,
+                    fixedAttachment: Boolean(site.fixedAttachment)
+                  }
+                ];
 
-          const targetSlot = slots.find((s) => s.slotId === slotId);
-          const patch = {
+          const existingIdx = slots.findIndex((s) => s.slotId === slotId);
+          const baseSlot = existingIdx >= 0 ? slots[existingIdx] : { slotId, enabled: true, posX: 50, scalePercent: 100 };
+          const nextFit = message.recommendedFit || baseSlot.fit || globalFitSettings.fit || 'cover';
+          const nextPosY =
+            typeof message.recommendedPosY === 'number'
+              ? message.recommendedPosY
+              : (baseSlot.posY ?? 50);
+
+          const updatedSlot = {
+            ...baseSlot,
+            slotId,
+            enabled: baseSlot.enabled !== false,
+            boundImageId: baseSlot.boundImageId || site.boundImageId || activeImageId || '',
             targetMode: 'picked',
-            shortTitle: message.shortTitle || '區塊',
+            shortTitle: message.shortTitle || baseSlot.shortTitle || '區塊',
             pickedSelector: message.selector || '',
             pickedPseudo: message.pickedPseudo || null,
             similarSelector: message.similarSelector || '',
-            similarCount: message.similarCount || 1,
-            boxWidth: message.boxWidth || 0,
-            boxHeight: message.boxHeight || 0,
+            similarCount: Number(message.similarCount) || 1,
+            matchSimilar: false,
+            boxWidth: Number(message.boxWidth) || 0,
+            boxHeight: Number(message.boxHeight) || 0,
             detectedUrl: message.detectedUrl || '',
-            pickedLabel: message.label || ''
+            pickedLabel: message.label || '',
+            fit: nextFit,
+            posX: baseSlot.posX ?? 50,
+            posY: nextPosY
           };
-          if (targetSlot) {
-            Object.assign(targetSlot, patch);
+
+          if (existingIdx >= 0) {
+            slots[existingIdx] = updatedSlot;
           } else {
-            slots.push({ slotId, enabled: true, ...patch });
+            slots.push(updatedSlot);
           }
 
           domainConfigs[scopeKey] = {
             ...site,
-            slots,
-            ...patch
+            activeSlotId: slotId,
+            boundImageId: updatedSlot.boundImageId,
+            targetMode: 'picked',
+            pickedSelector: updatedSlot.pickedSelector,
+            pickedPseudo: updatedSlot.pickedPseudo,
+            pickedLabel: updatedSlot.pickedLabel,
+            fit: updatedSlot.fit,
+            posX: updatedSlot.posX,
+            posY: updatedSlot.posY,
+            slots
           };
           await chrome.storage.local.set({ domainConfigs });
+
+          try {
+            await chrome.runtime.sendMessage({
+              type: 'PICKED_SLOT_COMMITTED',
+              scopeKey,
+              slotId,
+              tabId: sender?.tab?.id
+            });
+          } catch {}
         }
       }
       sendResponse({ ok: true });
