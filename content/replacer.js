@@ -1,8 +1,8 @@
-// Universal Web & Mobile Background & Element Replacer Engine v10 (v3.1.0)
+// Universal Web & Mobile Background & Element Replacer Engine v11 (v3.1.1)
 // Supports 2D X/Y offset, 50-200% zoom scale, hide inner text, batch similar-element replacement,
-// global ref-counted original DOM backup, scroll-resilient Before/After split slider, and 60fps cached picker.
+// reload-resilient size locking & self-healing selectors, ref-counted DOM backup, and scroll-resilient split slider.
 (() => {
-  const ENGINE_VERSION = 10;
+  const ENGINE_VERSION = 11;
   if (window.__WP_REPLACER_VERSION__ === ENGINE_VERSION && window.__WP_REPLACER_API__) {
     return;
   }
@@ -53,10 +53,30 @@
 
   let nextTargetUid = 1;
   let domObserver = null;
+  let docImgLoadListener = null;
+  let pendingRetryTimers = [];
   let isApplyingInternal = false;
   let isComparingOriginal = false;
   let pickerCleanup = null;
   let toastTimer = null;
+
+  const LAZY_IMG_ATTRS = ['data-src', 'data-original', 'data-lazy', 'data-lazy-src'];
+  const VOLATILE_ID_RE =
+    /^(swiper-|el-id-|el-popper-|van-|headlessui-|radix-|mui-|rc-|uid-|uuid-|v-|aria-|:r)|[_:-][0-9a-f]{6,}|\d{4,}/i;
+
+  function isStableDomId(id) {
+    if (!id || typeof id !== 'string') return false;
+    const trimmed = id.trim();
+    if (!trimmed || trimmed.length > 64) return false;
+    return !VOLATILE_ID_RE.test(trimmed);
+  }
+
+  function clearPendingRetryTimers() {
+    for (const t of pendingRetryTimers) {
+      clearTimeout(t);
+    }
+    pendingRetryTimers = [];
+  }
 
   if (!window.__WP_LAST_RIGHT_CLICK__) {
     window.__WP_LAST_RIGHT_CLICK__ = { x: 0, y: 0, target: null, ts: 0 };
@@ -78,6 +98,8 @@
     return {
       slotId,
       config: null,
+      appliedCount: 0,
+      expectedCount: 1,
       resolvedUrl: '',
       blobUrl: '',
       imgElements: new Set(),
@@ -240,8 +262,18 @@
 
   function getRememberedImgUrl(img) {
     if (!img.dataset.wpOrigUrl) {
-      img.dataset.wpOrigUrl =
-        img.currentSrc || img.getAttribute('src') || img.getAttribute('srcset') || '';
+      let lazySrc = '';
+      for (const attr of LAZY_IMG_ATTRS) {
+        const val = img.getAttribute(attr);
+        if (val && !val.startsWith('data:')) {
+          lazySrc = val;
+          break;
+        }
+      }
+      const directSrc = img.currentSrc || img.getAttribute('src') || img.getAttribute('srcset') || '';
+      const isPlaceholderData =
+        directSrc.startsWith('data:image/gif') || directSrc.startsWith('data:image/svg');
+      img.dataset.wpOrigUrl = !directSrc || (isPlaceholderData && lazySrc) ? lazySrc || directSrc : directSrc;
     }
     return img.dataset.wpOrigUrl;
   }
@@ -339,7 +371,7 @@
     return isSubViewportBox(el) && UI_WIDGET_CLASS_EXCLUDE_RE.test(idAndClass);
   }
 
-  function applyInlineBgToSlot(slotState, el, imageUrl, opts) {
+  function applyInlineBgToSlot(slotState, el, imageUrl, opts, explicitBox = null) {
     let rec = globalOriginalInlineMap.get(el);
     if (!rec || rec.slots.size === 0) {
       const saved = {};
@@ -355,11 +387,19 @@
     rec.slots.add(slotState.slotId);
     slotState.inlineElements.add(el);
 
-    const r = el.getBoundingClientRect();
+    const liveRect = el.getBoundingClientRect();
+    const box =
+      explicitBox && explicitBox.width > 0 && explicitBox.height > 0
+        ? explicitBox
+        : liveRect.width >= 10 && liveRect.height >= 10
+          ? liveRect
+          : opts.boxWidth > 0 && opts.boxHeight > 0
+            ? { width: opts.boxWidth, height: opts.boxHeight }
+            : liveRect;
     const effectiveSize = computeEffectiveBgSize(
       opts.fit,
       opts.scalePercent,
-      r,
+      box,
       opts.imgWidth,
       opts.imgHeight
     );
@@ -413,11 +453,104 @@
     }
   }
 
+  function resolveImgLockDimensions(img, rect, opts) {
+    const refW = Number(opts?.boxWidth) || 0;
+    const refH = Number(opts?.boxHeight) || 0;
+    const currentAttrSrc = img.getAttribute('src') || '';
+    const isLoadedRealImg =
+      img.complete &&
+      img.naturalWidth > 1 &&
+      img.naturalHeight > 1 &&
+      currentAttrSrc !== TRANSPARENT_1X1_GIF;
+
+    if (isLoadedRealImg && rect.width >= 10 && rect.height >= 10) {
+      return { width: rect.width, height: rect.height, reliable: true };
+    }
+
+    if (refW > 0 && refH > 0) {
+      if (rect.width >= 10 && rect.height < 10) {
+        if (Math.abs(rect.width - refW) <= refW * 0.4) {
+          return {
+            width: rect.width,
+            height: Math.round(rect.width * (refH / refW) * 100) / 100,
+            reliable: true
+          };
+        }
+        return { width: refW, height: refH, reliable: true };
+      }
+      if (rect.height >= 10 && rect.width < 10) {
+        if (Math.abs(rect.height - refH) <= refH * 0.4) {
+          return {
+            width: Math.round(rect.height * (refW / refH) * 100) / 100,
+            height: rect.height,
+            reliable: true
+          };
+        }
+        return { width: refW, height: refH, reliable: true };
+      }
+      if (rect.width >= refW * 0.5 && rect.height >= refH * 0.5) {
+        return { width: rect.width, height: rect.height, reliable: true };
+      }
+      return { width: refW, height: refH, reliable: true };
+    }
+
+    const attrW = parseFloat(img.getAttribute('width')) || 0;
+    const attrH = parseFloat(img.getAttribute('height')) || 0;
+    const cs = getComputedStyle(img);
+    const cssW = parseFloat(cs.width) || 0;
+    const cssH = parseFloat(cs.height) || 0;
+    const fallbackW = rect.width >= 10 ? rect.width : cssW >= 10 ? cssW : attrW;
+    const fallbackH = rect.height >= 10 ? rect.height : cssH >= 10 ? cssH : attrH;
+    return {
+      width: fallbackW,
+      height: fallbackH,
+      reliable: fallbackW >= 10 && fallbackH >= 10
+    };
+  }
+
+  function probeOriginalImgDimensionsAsync(img, origUrl, rec, slotId) {
+    if (!origUrl || origUrl.startsWith('data:image/gif') || rec.probingOrigSize) return;
+    const absUrl = extractRawUrlFromCssOrSrc(origUrl);
+    if (!absUrl) return;
+    rec.probingOrigSize = true;
+    const probe = new Image();
+    probe.onload = () => {
+      rec.probingOrigSize = false;
+      if (!img.isConnected || probe.naturalWidth <= 1 || probe.naturalHeight <= 1) return;
+      const curW = rec.backup.origRectWidth;
+      const curH = rec.backup.origRectHeight;
+      let nextW = curW;
+      let nextH = curH;
+      if (curW >= 10 && curH < 10) {
+        nextH = Math.round(curW * (probe.naturalHeight / probe.naturalWidth) * 100) / 100;
+      } else if (curH >= 10 && curW < 10) {
+        nextW = Math.round(curH * (probe.naturalWidth / probe.naturalHeight) * 100) / 100;
+      } else if (curW < 10 && curH < 10) {
+        nextW = probe.naturalWidth;
+        nextH = probe.naturalHeight;
+      }
+      if (nextW >= 10 && nextH >= 10) {
+        rec.backup.origRectWidth = nextW;
+        rec.backup.origRectHeight = nextH;
+        const st = slotStates.get(slotId);
+        if (st?.config && !isComparingOriginal && !isApplyingInternal) {
+          applyWallpaper(st.config);
+        }
+      }
+    };
+    probe.onerror = () => {
+      rec.probingOrigSize = false;
+    };
+    probe.src = absUrl;
+  }
+
   function applyImgToSlot(slotState, img, imageUrl, opts) {
-    getRememberedImgUrl(img);
+    const origUrl = getRememberedImgUrl(img);
+    const rect = img.getBoundingClientRect();
+    const resolvedSize = resolveImgLockDimensions(img, rect, opts);
+
     let rec = globalOriginalImgMap.get(img);
     if (!rec || rec.slots.size === 0) {
-      const rect = img.getBoundingClientRect();
       const pictureSources = [];
       if (img.parentElement?.tagName === 'PICTURE') {
         img.parentElement.querySelectorAll('source').forEach((srcEl) => {
@@ -428,18 +561,27 @@
           });
         });
       }
+      const lazyAttrs = {};
+      for (const attr of LAZY_IMG_ATTRS) {
+        if (img.hasAttribute(attr)) {
+          lazyAttrs[attr] = img.getAttribute(attr);
+        }
+      }
       rec = {
         backup: {
-          origRectWidth: rect.width,
-          origRectHeight: rect.height,
+          origRectWidth: resolvedSize.width,
+          origRectHeight: resolvedSize.height,
           hasSrc: img.hasAttribute('src'),
           src: img.getAttribute('src'),
           hasSrcset: img.hasAttribute('srcset'),
           srcset: img.getAttribute('srcset'),
+          lazyAttrs,
           widthVal: img.style.getPropertyValue('width'),
           widthPri: img.style.getPropertyPriority('width'),
           heightVal: img.style.getPropertyValue('height'),
           heightPri: img.style.getPropertyPriority('height'),
+          flexShrinkVal: img.style.getPropertyValue('flex-shrink'),
+          flexShrinkPri: img.style.getPropertyPriority('flex-shrink'),
           objectFit: img.style.getPropertyValue('object-fit'),
           objectFitPri: img.style.getPropertyPriority('object-fit'),
           objectPosition: img.style.getPropertyValue('object-position'),
@@ -450,27 +592,44 @@
           filterPri: img.style.getPropertyPriority('filter'),
           pictureSources
         },
-        slots: new Set()
+        slots: new Set(),
+        probingOrigSize: false
       };
       globalOriginalImgMap.set(img, rec);
+    } else if (
+      (rec.backup.origRectWidth < 10 || rec.backup.origRectHeight < 10) &&
+      resolvedSize.width >= 10 &&
+      resolvedSize.height >= 10
+    ) {
+      rec.backup.origRectWidth = resolvedSize.width;
+      rec.backup.origRectHeight = resolvedSize.height;
     }
+
     rec.slots.add(slotState.slotId);
     slotState.imgElements.add(img);
 
     const backup = rec.backup;
+    if (!resolvedSize.reliable && (backup.origRectWidth < 10 || backup.origRectHeight < 10)) {
+      probeOriginalImgDimensionsAsync(img, origUrl, rec, slotState.slotId);
+    }
+
     const vw = Math.max(1, window.innerWidth);
     const vh = Math.max(1, window.innerHeight);
     if (
-      backup.origRectWidth > 0 &&
-      backup.origRectHeight > 0 &&
+      backup.origRectWidth >= 10 &&
+      backup.origRectHeight >= 10 &&
       (backup.origRectWidth < vw * 0.85 || backup.origRectHeight < vh * 0.75)
     ) {
       img.style.setProperty('width', `${Math.round(backup.origRectWidth * 100) / 100}px`, 'important');
       img.style.setProperty('height', `${Math.round(backup.origRectHeight * 100) / 100}px`, 'important');
+      img.style.setProperty('flex-shrink', '0', 'important');
     }
 
     backup.pictureSources.forEach(({ el }) => el.removeAttribute('srcset'));
     img.removeAttribute('srcset');
+    for (const attr of LAZY_IMG_ATTRS) {
+      if (img.hasAttribute(attr)) img.removeAttribute(attr);
+    }
 
     const scale = Number(opts.scalePercent) || 100;
     if (scale !== 100) {
@@ -480,8 +639,11 @@
       if (img.src !== TRANSPARENT_1X1_GIF) {
         img.src = TRANSPARENT_1X1_GIF;
       }
-      // 縮放模式下壓暗效果已由 applyInlineBgToSlot 內建 linear-gradient 處理，此處還原網站原有行內 filter 避免雙重壓暗或誤刪原濾鏡
-      applyInlineBgToSlot(slotState, img, imageUrl, opts);
+      // 縮放模式下壓暗效果已由 applyInlineBgToSlot 內建 linear-gradient 處理，並傳入鎖定後的原區塊尺寸確保重整瞬間比例精準
+      applyInlineBgToSlot(slotState, img, imageUrl, opts, {
+        width: backup.origRectWidth,
+        height: backup.origRectHeight
+      });
       if (backup.filter) {
         img.style.setProperty('filter', backup.filter, backup.filterPri);
       } else {
@@ -742,11 +904,20 @@
         if (backup.hasSrcset) img.setAttribute('srcset', backup.srcset ?? '');
         else img.removeAttribute('srcset');
 
+        if (backup.lazyAttrs) {
+          for (const [attr, val] of Object.entries(backup.lazyAttrs)) {
+            img.setAttribute(attr, val ?? '');
+          }
+        }
+
         if (backup.widthVal) img.style.setProperty('width', backup.widthVal, backup.widthPri);
         else img.style.removeProperty('width');
 
         if (backup.heightVal) img.style.setProperty('height', backup.heightVal, backup.heightPri);
         else img.style.removeProperty('height');
+
+        if (backup.flexShrinkVal) img.style.setProperty('flex-shrink', backup.flexShrinkVal, backup.flexShrinkPri);
+        else img.style.removeProperty('flex-shrink');
 
         if (backup.objectFit) img.style.setProperty('object-fit', backup.objectFit, backup.objectFitPri);
         else img.style.removeProperty('object-fit');
@@ -815,9 +986,16 @@
     isApplyingInternal = true;
     try {
       isComparingOriginal = false;
-      if (stopObserver && domObserver) {
-        domObserver.disconnect();
-        domObserver = null;
+      if (stopObserver) {
+        clearPendingRetryTimers();
+        if (domObserver) {
+          domObserver.disconnect();
+          domObserver = null;
+        }
+        if (docImgLoadListener) {
+          document.removeEventListener('load', docImgLoadListener, true);
+          docImgLoadListener = null;
+        }
       }
       for (const st of slotStates.values()) {
         revertSlotDomEffects(st, true);
@@ -846,10 +1024,17 @@
   }
 
   function getStatus() {
+    const appliedIds = [];
+    for (const [sid, st] of slotStates.entries()) {
+      if ((st.appliedCount || 0) > 0) {
+        appliedIds.push(sid);
+      }
+    }
     return {
       ok: true,
-      activeSlotCount: slotStates.size,
-      activeSlotIds: Array.from(slotStates.keys()),
+      activeSlotCount: appliedIds.length,
+      configuredSlotCount: slotStates.size,
+      activeSlotIds: appliedIds,
       isComparingOriginal,
       isSplitActive: isSplitCompareActive()
     };
@@ -1519,6 +1704,197 @@
     return targets;
   }
 
+  function isNodeSizeCompatible(node, refWidth = 0, refHeight = 0) {
+    if (!node || node.nodeType !== 1) return false;
+    const cs = getComputedStyle(node);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.01) {
+      return false;
+    }
+    const r = node.getBoundingClientRect();
+    const imgNode = node.tagName === 'IMG' ? node : node.querySelector?.('img');
+    const pendingImg = Boolean(
+      imgNode &&
+        (!imgNode.complete ||
+          imgNode.naturalHeight === 0 ||
+          imgNode.getAttribute('src') === TRANSPARENT_1X1_GIF)
+    );
+
+    if (!pendingImg && (r.width < 10 || r.height < 10)) {
+      return false;
+    }
+
+    if (refWidth > 0 && refHeight > 0) {
+      if (r.width >= 10 && (r.width < refWidth * 0.55 || r.width > refWidth * 1.65)) {
+        return false;
+      }
+      if (r.height >= 10 && (r.height < refHeight * 0.55 || r.height > refHeight * 1.65)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // 將舊設定或框架產生的動態隨機 ID（如 #swiper-wrapper-9a81f... / #el-id-...）及易位移的 :nth-child 自癒轉為穩定選擇器
+  function buildCandidateSelectors(rawSelector) {
+    if (!rawSelector || typeof rawSelector !== 'string') return [];
+    const list = [rawSelector];
+
+    let healed = rawSelector
+      .replace(/([a-z0-9_-]*)#swiper-wrapper-[a-z0-9_-]+/gi, (_, tag) => `${tag || ''}.swiper-wrapper`)
+      .replace(/([a-z0-9_-]*)#([a-zA-Z0-9_:-]+)/g, (full, tag, rawId) => {
+        const unescapedId = rawId.replace(/\\/g, '');
+        if (isStableDomId(unescapedId) && document.getElementById(unescapedId)) {
+          return full;
+        }
+        return tag || '*';
+      })
+      .replace(/^\*\s*>\s*/, '');
+
+    if (healed && !list.includes(healed)) {
+      list.push(healed);
+    }
+
+    const noNthHealed = (healed || rawSelector).replace(/:nth-child\(\d+\)/g, '').trim();
+    if (noNthHealed && !list.includes(noNthHealed)) {
+      list.push(noNthHealed);
+    }
+
+    const parts = noNthHealed.split(/\s*>\s*/).filter((p) => p && p !== '*');
+    if (parts.length >= 3) {
+      const tail3 = parts.slice(-3).join(' > ');
+      if (!list.includes(tail3)) list.push(tail3);
+    }
+    if (parts.length >= 2) {
+      const tail2 = parts.slice(-2).join(' > ');
+      if (!list.includes(tail2)) list.push(tail2);
+    }
+    return list;
+  }
+
+  function nodeMatchesDetectedAsset(node, targetFileName) {
+    if (!node || !targetFileName) return false;
+    if (node.tagName === 'IMG') {
+      return extractUrlFilename(getRememberedImgUrl(node)).toLowerCase() === targetFileName;
+    }
+    const innerImg = node.querySelector?.('img');
+    if (innerImg && extractUrlFilename(getRememberedImgUrl(innerImg)).toLowerCase() === targetFileName) {
+      return true;
+    }
+    for (const p of [null, '::before', '::after']) {
+      if (extractUrlFilename(getRememberedBgUrl(node, p)).toLowerCase() === targetFileName) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findSinglePickedElement(
+    pickedSelector,
+    slotId,
+    refWidth = 0,
+    refHeight = 0,
+    detectedUrl = ''
+  ) {
+    const tagged = document.querySelector(`[data-wp-picked-slot="${CSS.escape(slotId)}"]`);
+    if (tagged && isNodeSizeCompatible(tagged, refWidth, refHeight)) {
+      return tagged;
+    }
+
+    const targetFileName = extractUrlFilename(detectedUrl).toLowerCase();
+    const candidates = buildCandidateSelectors(pickedSelector);
+
+    for (let i = 0; i < candidates.length; i++) {
+      const sel = candidates[i];
+      let matchedNodes = [];
+      try {
+        matchedNodes = Array.from(document.querySelectorAll(sel));
+      } catch {
+        continue;
+      }
+      if (!matchedNodes.length) continue;
+
+      if (i === 0 && matchedNodes.length === 1 && isNodeSizeCompatible(matchedNodes[0], refWidth, refHeight)) {
+        return matchedNodes[0];
+      }
+
+      const compatible = matchedNodes.filter((n) => isNodeSizeCompatible(n, refWidth, refHeight));
+      if (!compatible.length) continue;
+      if (compatible.length === 1) return compatible[0];
+
+      if (targetFileName) {
+        const byAsset = compatible.find((n) => nodeMatchesDetectedAsset(n, targetFileName));
+        if (byAsset) return byAsset;
+      }
+
+      if (refWidth > 0 && refHeight > 0) {
+        compatible.sort((a, b) => {
+          const ra = a.getBoundingClientRect();
+          const rb = b.getBoundingClientRect();
+          const da = Math.abs(ra.width - refWidth) + Math.abs(ra.height - refHeight);
+          const db = Math.abs(rb.width - refWidth) + Math.abs(rb.height - refHeight);
+          return da - db;
+        });
+        return compatible[0];
+      }
+    }
+
+    // 終極備援：透過點選時紀錄的原圖檔名與區塊尺寸跨 DOM 定位（即使框架重整後完全改變容器結構亦能精準命中）
+    if (targetFileName && targetFileName.length >= 3) {
+      const imgs = Array.from(document.querySelectorAll('img'));
+      for (const img of imgs) {
+        if (
+          nodeMatchesDetectedAsset(img, targetFileName) &&
+          isNodeSizeCompatible(img, refWidth, refHeight)
+        ) {
+          return img;
+        }
+      }
+      const allNodes = document.querySelectorAll('*');
+      for (let i = 0; i < allNodes.length; i++) {
+        const el = allNodes[i];
+        if (
+          el.tagName !== 'IMG' &&
+          nodeMatchesDetectedAsset(el, targetFileName) &&
+          isNodeSizeCompatible(el, refWidth, refHeight)
+        ) {
+          return el;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function narrowSimilarGroupIfMultipleLists(nodes, targetFileName, expectedCount = 0) {
+    if (nodes.length <= 1) return nodes;
+    const groups = new Map();
+    for (const n of nodes) {
+      const listRoot =
+        n.closest?.('.swiper-wrapper, ul, ol, tbody, [role="list"], [class*="list"], [class*="grid"]') ||
+        n.parentElement?.parentElement ||
+        document.body;
+      if (!groups.has(listRoot)) groups.set(listRoot, []);
+      groups.get(listRoot).push(n);
+    }
+    if (groups.size <= 1) return nodes;
+
+    if (targetFileName) {
+      for (const grp of groups.values()) {
+        if (grp.some((n) => nodeMatchesDetectedAsset(n, targetFileName))) {
+          return grp;
+        }
+      }
+    }
+    if (expectedCount > 1) {
+      for (const grp of groups.values()) {
+        if (grp.length === expectedCount) {
+          return grp;
+        }
+      }
+    }
+    return nodes;
+  }
+
   function findPickedTargets(
     pickedSelector,
     slotId,
@@ -1526,42 +1902,54 @@
     matchSimilar = false,
     similarSelector = '',
     refWidth = 0,
-    refHeight = 0
+    refHeight = 0,
+    detectedUrl = '',
+    expectedSimilarCount = 0
   ) {
-    if (matchSimilar && similarSelector) {
-      try {
-        const nodes = Array.from(document.querySelectorAll(similarSelector));
-        const multi = [];
-        for (const node of nodes) {
-          if (multi.length >= 48) break;
-          const cs = getComputedStyle(node);
-          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.01) {
-            continue;
+    const targetFileName = extractUrlFilename(detectedUrl).toLowerCase();
+
+    if (matchSimilar) {
+      const simCandidates = buildCandidateSelectors(similarSelector);
+      for (let i = 0; i < simCandidates.length; i++) {
+        const sel = simCandidates[i];
+        try {
+          let nodes = Array.from(document.querySelectorAll(sel)).filter((n) =>
+            isNodeSizeCompatible(n, refWidth, refHeight)
+          );
+          if (i > 0 && nodes.length > 1) {
+            nodes = narrowSimilarGroupIfMultipleLists(nodes, targetFileName, expectedSimilarCount);
           }
-          const r = node.getBoundingClientRect();
-          if (r.width < 10 || r.height < 10) continue;
-          if (refWidth > 0 && refHeight > 0) {
-            if (
-              r.width < refWidth * 0.55 ||
-              r.width > refWidth * 1.65 ||
-              r.height < refHeight * 0.55 ||
-              r.height > refHeight * 1.65
-            ) {
-              continue;
+          const multi = [];
+          for (const node of nodes) {
+            if (multi.length >= 48) break;
+            multi.push(...resolveElementToTargetList(node, true, pickedPseudo));
+          }
+          if (multi.length > 0) return multi;
+        } catch {}
+      }
+
+      // 若原 similarSelector 因動態 ID 變更未命中，先定位錨點元素再即時重建同組相似清單
+      const anchor = findSinglePickedElement(pickedSelector, slotId, refWidth, refHeight, detectedUrl);
+      if (anchor) {
+        const rebuilt = buildSimilarGroupSelector(anchor, refWidth, refHeight);
+        if (rebuilt.similarSelector) {
+          try {
+            const nodes = Array.from(document.querySelectorAll(rebuilt.similarSelector)).filter((n) =>
+              isNodeSizeCompatible(n, refWidth, refHeight)
+            );
+            const multi = [];
+            for (const node of nodes.slice(0, 48)) {
+              multi.push(...resolveElementToTargetList(node, true, pickedPseudo));
             }
-          }
-          multi.push(...resolveElementToTargetList(node, true, pickedPseudo));
+            if (multi.length > 0) return multi;
+          } catch {}
         }
-        if (multi.length > 0) return multi;
-      } catch {}
+        return resolveElementToTargetList(anchor, true, pickedPseudo);
+      }
+      return [];
     }
 
-    let el = document.querySelector(`[data-wp-picked-slot="${CSS.escape(slotId)}"]`);
-    if (!el && pickedSelector) {
-      try {
-        el = document.querySelector(pickedSelector);
-      } catch {}
-    }
+    const el = findSinglePickedElement(pickedSelector, slotId, refWidth, refHeight, detectedUrl);
     return resolveElementToTargetList(el, true, pickedPseudo);
   }
 
@@ -1597,13 +1985,15 @@
     return '區塊';
   }
 
-  function buildSimilarGroupSelector(el) {
+  function buildSimilarGroupSelector(el, fallbackWidth = 0, fallbackHeight = 0) {
     if (!el || el.nodeType !== 1 || !isSubViewportBox(el)) {
       return { similarSelector: '', similarCount: 1 };
     }
 
     const r = el.getBoundingClientRect();
-    if (r.width < 12 || r.height < 12) {
+    const refW = r.width >= 12 ? r.width : fallbackWidth;
+    const refH = r.height >= 12 ? r.height : fallbackHeight;
+    if (refW < 12 || refH < 12) {
       return { similarSelector: '', similarCount: 1 };
     }
 
@@ -1614,8 +2004,8 @@
           (c) =>
             c &&
             !c.startsWith('wp-') &&
-            !/^(active|selected|current|hover|focus|is-|has-)/i.test(c) &&
-            !/\d{3,}/.test(c)
+            !/^(active|selected|current|hover|focus|is-|has-|swiper-slide-)/i.test(c) &&
+            !/\d{4,}/.test(c)
         )
         .slice(0, 2);
       return clsList.length ? `${tag}${clsList.map((c) => `.${CSS.escape(c)}`).join('')}` : tag;
@@ -1626,30 +2016,23 @@
     let bestSel = '';
     let bestCount = 1;
 
-    for (let step = 0; step < 4 && anc && anc !== document.documentElement; step++) {
+    for (let step = 0; step < 6 && anc && anc !== document.documentElement; step++) {
       let ancToken = makeClassToken(anc);
-      if (anc.id && step >= 1) {
+      if (isStableDomId(anc.id) && step >= 1) {
         ancToken = `#${CSS.escape(anc.id)}`;
       }
       const candidateSel = [ancToken, ...childChain].join(' > ');
       try {
-        const matches = Array.from(document.querySelectorAll(candidateSel)).filter((n) => {
-          const cs = getComputedStyle(n);
-          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.01) {
-            return false;
-          }
-          const nr = n.getBoundingClientRect();
-          return (
-            nr.width >= r.width * 0.55 &&
-            nr.width <= r.width * 1.65 &&
-            nr.height >= r.height * 0.55 &&
-            nr.height <= r.height * 1.65
-          );
-        });
+        const matches = Array.from(document.querySelectorAll(candidateSel)).filter((n) =>
+          isNodeSizeCompatible(n, refW, refH)
+        );
         if (matches.length > 1 && matches.length <= 48 && matches.includes(el)) {
           bestSel = candidateSel;
           bestCount = matches.length;
-          break;
+          // 若上層祖先標籤過於寬泛（如純 div 無 class），繼續往上一層確認是否有更精準的容器 class
+          if (ancToken !== 'div' || step >= 2) {
+            break;
+          }
         }
       } catch {}
 
@@ -1750,8 +2133,10 @@
       pickedPseudo = null,
       matchSimilar = false,
       similarSelector = '',
+      similarCount = 1,
       boxWidth = 0,
       boxHeight = 0,
+      detectedUrl = '',
       fit = 'cover',
       position = '50% 0%',
       scalePercent = 100,
@@ -1810,7 +2195,9 @@
           Boolean(matchSimilar),
           similarSelector,
           boxWidth,
-          boxHeight
+          boxHeight,
+          detectedUrl,
+          Number(similarCount) || 1
         );
       } else {
         const autoRes = await findAutoTargets(candidateIndex);
@@ -1820,10 +2207,25 @@
         usedCandidateIndex = autoRes.usedIndex || 0;
       }
 
+      const savedCfg = { ...config, candidateIndex: usedCandidateIndex };
+      delete savedCfg.directElement;
+      delete savedCfg._skipSurvivorRefresh;
+      slotState.expectedCount =
+        targetMode === 'picked' && matchSimilar ? Math.max(2, Number(similarCount) || 2) : 1;
+
       if (!targets.length) {
-        slotStates.delete(slotId);
+        slotState.appliedCount = 0;
+        if (keepObserving) {
+          // 保留尚未掛載的非同步區塊設定（如 Vue API 遊戲列表／輪播／延遲載入元件），待 DOM 出現時立即自動補套用
+          slotState.config = savedCfg;
+          setupDomObserver(true, true);
+          schedulePendingSlotsRetry();
+        } else {
+          slotStates.delete(slotId);
+        }
         return {
           ok: false,
+          pending: Boolean(keepObserving),
           count: 0,
           message:
             targetMode === 'keyword'
@@ -1847,7 +2249,9 @@
         dimPercent,
         fixedAttachment,
         imgWidth: Number(imgWidth) || 0,
-        imgHeight: Number(imgHeight) || 0
+        imgHeight: Number(imgHeight) || 0,
+        boxWidth: Number(boxWidth) || 0,
+        boxHeight: Number(boxHeight) || 0
       };
 
       const labels = [];
@@ -1904,12 +2308,13 @@
         });
       });
 
-      const savedCfg = { ...config, candidateIndex: usedCandidateIndex };
-      delete savedCfg.directElement;
-      delete savedCfg._skipSurvivorRefresh;
+      slotState.appliedCount = targets.length;
       slotState.config = savedCfg;
 
       setupDomObserver(true, keepObserving);
+      if (keepObserving && slotState.appliedCount < slotState.expectedCount) {
+        schedulePendingSlotsRetry();
+      }
 
       return {
         ok: true,
@@ -2267,8 +2672,10 @@
       pickedSelector: selector,
       pickedPseudo,
       similarSelector,
+      similarCount,
       boxWidth: Math.round(dispRect.width),
       boxHeight: Math.round(dispRect.height),
+      detectedUrl,
       directElement: chosen,
       fit: chosenFit,
       position: `50% ${recommendedPosY}%`,
@@ -2331,58 +2738,179 @@
     return res;
   }
 
+  function isInternalExtensionNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    return (
+      node.id === OVERLAY_ID ||
+      node.id === BANNER_ID ||
+      node.id === STYLE_TAG_ID ||
+      node.id === TOAST_ID ||
+      node.id === HOVER_BOX_CONTAINER_ID ||
+      node.id === SPLIT_ROOT_ID ||
+      node.dataset?.wpMediaBackdrop === 'true'
+    );
+  }
+
+  function slotNeedsDynamicRefresh(st) {
+    if (!st?.config) return false;
+    if ((st.appliedCount || 0) === 0 || (st.appliedCount || 0) < (st.expectedCount || 1)) {
+      return true;
+    }
+    for (const img of st.imgElements) {
+      if (!img.isConnected) return true;
+    }
+    for (const el of st.inlineElements) {
+      if (!el.isConnected) return true;
+    }
+    return false;
+  }
+
+  async function runDynamicSlotsRefresh(forceAll = false) {
+    if (isApplyingInternal || isComparingOriginal || slotStates.size === 0) return;
+    const states = Array.from(slotStates.values()).filter((st) => st.config);
+    let anyAppliedNow = false;
+
+    for (const st of states) {
+      if (!forceAll && !slotNeedsDynamicRefresh(st)) continue;
+      const prevCount = st.appliedCount || 0;
+      const res = await applyWallpaper(st.config);
+      if (res?.ok && (st.appliedCount || 0) > prevCount) {
+        anyAppliedNow = true;
+      }
+    }
+
+    if (anyAppliedNow && window === window.top) {
+      try {
+        await chrome.runtime.sendMessage({
+          type: 'PAGE_SLOTS_APPLIED',
+          ...getStatus()
+        });
+      } catch {}
+    }
+  }
+
+  function schedulePendingSlotsRetry() {
+    clearPendingRetryTimers();
+    const delays = [260, 750, 1600, 3200, 5500];
+    for (const ms of delays) {
+      const timer = setTimeout(async () => {
+        const anyNeedy = Array.from(slotStates.values()).some((st) => slotNeedsDynamicRefresh(st));
+        if (!anyNeedy) {
+          clearPendingRetryTimers();
+          return;
+        }
+        await runDynamicSlotsRefresh(false);
+      }, ms);
+      pendingRetryTimers.push(timer);
+    }
+  }
+
   function setupDomObserver(guardAttributes, guardNavigation) {
+    const anySlotWantsNav =
+      Boolean(guardNavigation) ||
+      Array.from(slotStates.values()).some((st) => Boolean(st.config?.keepObserving));
+
     if (domObserver) {
       domObserver.disconnect();
       domObserver = null;
     }
-    if (!guardAttributes && !guardNavigation) return;
+    if (docImgLoadListener) {
+      document.removeEventListener('load', docImgLoadListener, true);
+      docImgLoadListener = null;
+    }
+    if (!guardAttributes && !anySlotWantsNav) return;
 
     let debounceTimer = null;
+    let forceAllOnNextTick = false;
+
+    const triggerDebounced = (forceAll = false) => {
+      if (forceAll) forceAllOnNextTick = true;
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(async () => {
+        const runAll = forceAllOnNextTick;
+        forceAllOnNextTick = false;
+        await runDynamicSlotsRefresh(runAll);
+      }, 130);
+    };
+
     domObserver = new MutationObserver((mutations) => {
       if (isApplyingInternal || isComparingOriginal || slotStates.size === 0) return;
 
-      let needsReapply = false;
+      let shouldTrigger = false;
+      let forceAll = false;
+      const hasNeedySlot = Array.from(slotStates.values()).some((st) => slotNeedsDynamicRefresh(st));
+
       for (const m of mutations) {
         if (m.type === 'attributes') {
           const t = m.target;
+          if (!t || t.nodeType !== 1 || isInternalExtensionNode(t)) continue;
           const trackedImg = Array.from(slotStates.values()).some((st) => st.imgElements.has(t));
-          if (t?.dataset?.wpTargetId || trackedImg) {
-            needsReapply = true;
+          if (t.dataset?.wpTargetId || trackedImg) {
+            shouldTrigger = true;
+            forceAll = true;
             break;
           }
-        } else if (guardNavigation && m.type === 'childList' && m.addedNodes.length > 0) {
-          const anyTagged = Boolean(document.querySelector('[data-wp-target-id]'));
-          const anyImg = Array.from(slotStates.values()).some((st) =>
-            Array.from(st.imgElements.values()).some((i) => i.isConnected)
-          );
-          if (!anyTagged && !anyImg) {
-            needsReapply = true;
+          if (hasNeedySlot && (t.tagName === 'IMG' || m.attributeName === 'class' || m.attributeName === 'style')) {
+            shouldTrigger = true;
+          }
+        } else if (anySlotWantsNav && m.type === 'childList') {
+          let hasRealDomChange = false;
+          for (const n of m.addedNodes) {
+            if (n.nodeType === 1 && !isInternalExtensionNode(n)) {
+              hasRealDomChange = true;
+              break;
+            }
+          }
+          if (!hasRealDomChange) {
+            for (const n of m.removedNodes) {
+              if (n.nodeType === 1 && !isInternalExtensionNode(n)) {
+                hasRealDomChange = true;
+                break;
+              }
+            }
+          }
+          if (!hasRealDomChange) continue;
+
+          if (hasNeedySlot) {
+            shouldTrigger = true;
             break;
+          }
+
+          // 若同組相似區塊（如輪播或無限列表）動態新增了更多同類卡片，自動同步補換新卡片
+          for (const st of slotStates.values()) {
+            if (st.config?.matchSimilar && st.config?.similarSelector) {
+              shouldTrigger = true;
+              forceAll = true;
+              break;
+            }
           }
         }
       }
 
-      if (needsReapply) {
-        clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(async () => {
-          if (isApplyingInternal || isComparingOriginal) return;
-          const configs = Array.from(slotStates.values())
-            .map((st) => st.config)
-            .filter(Boolean);
-          for (const cfg of configs) {
-            await applyWallpaper(cfg);
-          }
-        }, 140);
+      if (shouldTrigger) {
+        triggerDebounced(forceAll);
       }
     });
 
     domObserver.observe(document.documentElement, {
-      childList: Boolean(guardNavigation),
+      childList: anySlotWantsNav,
       subtree: true,
       attributes: Boolean(guardAttributes),
-      attributeFilter: ['src', 'srcset', 'style']
+      attributeFilter: ['src', 'srcset', 'data-src', 'style', 'class']
     });
+
+    if (anySlotWantsNav) {
+      docImgLoadListener = (e) => {
+        if (isApplyingInternal || isComparingOriginal) return;
+        if (e.target?.tagName === 'IMG') {
+          const hasNeedy = Array.from(slotStates.values()).some((st) => slotNeedsDynamicRefresh(st));
+          if (hasNeedy) {
+            triggerDebounced(false);
+          }
+        }
+      };
+      document.addEventListener('load', docImgLoadListener, true);
+    }
   }
 
   // --- 自由點選任意元件與圖層切換工具（支援任意小圖、Logo、遊戲圖卡、按鈕、細框膠囊、偽元素與大背景） ---
@@ -2390,7 +2918,7 @@
   function buildUniqueSelector(el) {
     if (!el || el.nodeType !== 1) return 'body';
     if (el === document.body) return 'body';
-    if (el.id) {
+    if (isStableDomId(el.id)) {
       const idSel = `#${CSS.escape(el.id)}`;
       try {
         if (document.querySelectorAll(idSel).length === 1) return idSel;
@@ -2402,7 +2930,7 @@
     let depth = 0;
     while (cur && cur.nodeType === 1 && cur !== document.documentElement && depth < 14) {
       let part = cur.tagName.toLowerCase();
-      if (cur.id) {
+      if (isStableDomId(cur.id)) {
         const idSel = `#${CSS.escape(cur.id)}`;
         try {
           if (document.querySelectorAll(idSel).length === 1) {
@@ -2412,7 +2940,12 @@
         } catch {}
       }
       const clsList = Array.from(cur.classList || [])
-        .filter((c) => c && !c.startsWith('wp-'))
+        .filter(
+          (c) =>
+            c &&
+            !c.startsWith('wp-') &&
+            !/^(active|selected|current|hover|focus|is-|has-|swiper-slide-)/i.test(c)
+        )
         .slice(0, 2);
       if (clsList.length) {
         part += clsList.map((c) => `.${CSS.escape(c)}`).join('');
@@ -2753,7 +3286,9 @@
         Boolean(slotConfig.matchSimilar),
         slotConfig.similarSelector || '',
         slotConfig.boxWidth || 0,
-        slotConfig.boxHeight || 0
+        slotConfig.boxHeight || 0,
+        slotConfig.detectedUrl || '',
+        Number(slotConfig.similarCount) || 1
       );
     } else {
       const autoRes = await findAutoTargets(slotConfig.candidateIndex || 0);
@@ -2869,7 +3404,12 @@
         slotConfig.pickedSelector,
         slotConfig.slotId || 'slot-1',
         slotConfig.pickedPseudo || null,
-        false
+        false,
+        '',
+        slotConfig.boxWidth || 0,
+        slotConfig.boxHeight || 0,
+        slotConfig.detectedUrl || '',
+        1
       );
     } else if (slotConfig?.targetMode === 'keyword' && slotConfig.keyword) {
       targets = await findKeywordTargets(slotConfig.keyword);

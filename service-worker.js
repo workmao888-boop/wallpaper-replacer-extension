@@ -301,8 +301,10 @@ async function applyAllSlotsForScope(tabId, scopeKey, resetBeforeApply = false) 
       pickedPseudo: slot.pickedPseudo || null,
       matchSimilar: Boolean(slot.matchSimilar),
       similarSelector: slot.similarSelector || '',
+      similarCount: Number(slot.similarCount) || 1,
       boxWidth: slot.boxWidth || 0,
       boxHeight: slot.boxHeight || 0,
+      detectedUrl: slot.detectedUrl || '',
       fit: slot.fit || 'cover',
       position: `${slot.posX ?? 50}% ${slot.posY ?? 0}%`,
       scalePercent: Number(slot.scalePercent) || 100,
@@ -320,6 +322,14 @@ async function applyAllSlotsForScope(tabId, scopeKey, resetBeforeApply = false) 
       args: [payload]
     });
   }
+
+  try {
+    await chrome.runtime.sendMessage({
+      type: 'AUTO_APPLY_COMPLETED',
+      tabId,
+      scopeKey
+    });
+  } catch {}
 }
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {

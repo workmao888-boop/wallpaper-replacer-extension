@@ -1358,8 +1358,10 @@ async function buildPayloadForSlot(slot, overrideCandidateIndex = null) {
     pickedPseudo: slot.pickedPseudo || null,
     matchSimilar: Boolean(slot.matchSimilar),
     similarSelector: slot.similarSelector || '',
+    similarCount: Number(slot.similarCount) || 1,
     boxWidth: slot.boxWidth || 0,
     boxHeight: slot.boxHeight || 0,
+    detectedUrl: slot.detectedUrl || '',
     fit: slot.fit,
     position: `${slot.posX ?? 50}% ${slot.posY ?? 0}%`,
     scalePercent: Number(slot.scalePercent) || 100,
@@ -2428,6 +2430,12 @@ chrome.runtime.onMessage.addListener(async (message) => {
     setComparisonToolsEnabled(true);
     const cur = getActiveSlot();
     showStatus(`[${cur.title}] 已透過右鍵替換：${cur.pickedLabel || cur.pickedSelector}`);
+  } else if (message?.type === 'AUTO_APPLY_COMPLETED' || message?.type === 'PAGE_SLOTS_APPLIED') {
+    const st = await refreshPageActiveStatus();
+    if (st.hasActiveSlots && message.type === 'AUTO_APPLY_COMPLETED') {
+      const enabledCount = slots.filter((s) => s.enabled !== false).length;
+      showStatus(`已於重整後自動維持替換設定（共 ${enabledCount} 個啟用區塊）`);
+    }
   } else if (message?.type === 'ACTIVE_SLOT_IMAGE_CYCLED') {
     await syncTabContext();
     await renderGalleryAndPreview();
